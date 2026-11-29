@@ -1,23 +1,27 @@
-"""Three-dimensional Dijkstra cost field used for path observations."""
+"""Three-dimensional Dijkstra cost field for seabed teacher paths."""
 import numpy as np
 from scipy.sparse import csr_matrix
 from scipy.sparse.csgraph import dijkstra
 
 
-def build_cost_field(goal, obstacles, start, resolution=8.0,
-                     obstacle_margin=5.0, goal_radius=12.0,
-                     planning_bounds=((-100.0, -350.0, 0.0),
-                                      (700.0, 350.0, 100.0)),
-                     vertical_cost_scale=2.0,
-                     planner_goal_radius=0.0,
-                     terrain_height=None):
-    """Build reverse distances to one goal cell or an optional goal region.
+def build_cost_field(
+    goal,
+    terrain_height,
+    resolution=8.0,
+    terrain_margin=8.0,
+    planning_bounds=((-100.0, -750.0, 0.0), (1100.0, 750.0, 100.0)),
+    vertical_cost_scale=2.0,
+):
+    """Build reverse distances to the grid cell containing the goal.
 
-    The default targets only the grid cell nearest the goal center. A positive
-    ``planner_goal_radius`` reproduces the former spherical goal-region mode.
+    ``terrain_height`` is a callable accepting x/y arrays and returning the
+    seabed elevation. Cells inside the user-specified terrain margin are
+    occupied and cannot be used by the teacher planner.
     """
     if resolution <= 0.0:
         raise ValueError("resolution must be positive")
+    if terrain_margin < 0.0:
+        raise ValueError("terrain_margin must be nonnegative")
     lower = np.asarray(planning_bounds[0], dtype=float)
     upper = np.asarray(planning_bounds[1], dtype=float)
     if np.any(upper <= lower):
@@ -28,48 +32,32 @@ def build_cost_field(goal, obstacles, start, resolution=8.0,
     axes = [lower[i] + np.arange(shape[i]) * resolution for i in range(3)]
     grid_x, grid_y, grid_z = np.meshgrid(*axes, indexing="ij")
 
-    occupancy = np.zeros(shape, dtype=bool)
-    for center, radius in obstacles:
-        center = np.asarray(center, dtype=float)
-        inflated = float(radius) + obstacle_margin
-        occupancy |= ((grid_x - center[0]) ** 2
-                      + (grid_y - center[1]) ** 2
-                      + (grid_z - center[2]) ** 2 <= inflated ** 2)
-    if terrain_height is not None:
-        surface = np.asarray(
-            terrain_height(grid_x[:, :, 0], grid_y[:, :, 0]),
-            dtype=np.float32,
-        )
-        occupancy |= grid_z <= (surface[:, :, None] + obstacle_margin)
+    surface = np.asarray(
+        terrain_height(grid_x[:, :, 0], grid_y[:, :, 0]),
+        dtype=np.float32,
+    )
+    occupancy = grid_z <= (surface[:, :, None] + terrain_margin)
 
-    if planner_goal_radius > 0.0:
-        goal_grid = ((grid_x - goal[0]) ** 2
-                     + (grid_y - goal[1]) ** 2
-                     + (grid_z - goal[2]) ** 2 <= planner_goal_radius ** 2)
-        goal_grid &= ~occupancy
-    else:
-        goal_grid = np.zeros(shape, dtype=bool)
-    if not goal_grid.any():
-        index = tuple(np.clip(
-            np.rint((goal - lower) / resolution).astype(int),
-            0, np.asarray(shape) - 1,
-        ))
-        goal_grid[index] = True
-        occupancy[index] = False
+    goal_index = tuple(np.clip(
+        np.rint((np.asarray(goal, dtype=float) - lower) / resolution)
+        .astype(int),
+        0,
+        np.asarray(shape) - 1,
+    ))
+    # The goal itself is validated by the environment to have a larger
+    # clearance than the planner margin. The nearest grid cell may still be
+    # inflated by discretisation, so mark that single cell as free.
+    occupancy[goal_index] = False
 
     free_mask = ~occupancy
     free_indices = np.flatnonzero(free_mask)
     node_map = np.full(occupancy.size, -1, dtype=np.int32)
     node_map[free_indices] = np.arange(free_indices.size, dtype=np.int32)
-    coordinates = np.stack(np.unravel_index(free_indices, shape), axis=1)
-    strides = np.array([
-        shape[1] * shape[2],
-        shape[2],
-        1,
-    ], dtype=np.int64)
-    flat_indices = coordinates @ strides
-    shape_array = np.asarray(shape)
+    node_map = node_map.reshape(shape)
 
+    # Build the 26-neighbour grid graph from shifted slices. This visits each
+    # edge once instead of materialising neighbour coordinate arrays, which
+    # dominated the reset cost before.
     edge_sources = []
     edge_targets = []
     edge_weights = []
@@ -78,24 +66,30 @@ def build_cost_field(goal, obstacles, start, resolution=8.0,
             for dz in (-1, 0, 1):
                 if (dx, dy, dz) <= (0, 0, 0):
                     continue
-                length = np.linalg.norm((dx, dy, vertical_cost_scale * dz))
-                neighbor_coordinates = coordinates + (dx, dy, dz)
-                inside = np.all(
-                    (neighbor_coordinates >= 0)
-                    & (neighbor_coordinates < shape_array),
-                    axis=1,
+                source_slice = (
+                    slice(max(0, -dx), shape[0] - max(0, dx)),
+                    slice(max(0, -dy), shape[1] - max(0, dy)),
+                    slice(max(0, -dz), shape[2] - max(0, dz)),
                 )
-                neighbor_flat = flat_indices + int(
-                    np.dot((dx, dy, dz), strides)
+                target_slice = (
+                    slice(max(0, dx), shape[0] - max(0, -dx)),
+                    slice(max(0, dy), shape[1] - max(0, -dy)),
+                    slice(max(0, dz), shape[2] - max(0, -dz)),
                 )
-                neighbor_nodes = np.full(free_indices.size, -1, dtype=np.int32)
-                neighbor_nodes[inside] = node_map[neighbor_flat[inside]]
-                connected = neighbor_nodes >= 0
-                sources = np.flatnonzero(connected)
-                edge_sources.append(sources)
-                edge_targets.append(neighbor_nodes[connected])
+                sources = node_map[source_slice]
+                targets = node_map[target_slice]
+                connected = (sources >= 0) & (targets >= 0)
+                if not connected.any():
+                    continue
+                edge_sources.append(sources[connected])
+                edge_targets.append(targets[connected])
+                length = np.linalg.norm(
+                    (dx, dy, vertical_cost_scale * dz)
+                )
                 edge_weights.append(np.full(
-                    sources.size, resolution * float(length), dtype=np.float32
+                    int(connected.sum()),
+                    resolution * float(length),
+                    dtype=np.float32,
                 ))
 
     graph = csr_matrix(
@@ -105,17 +99,10 @@ def build_cost_field(goal, obstacles, start, resolution=8.0,
         ),
         shape=(free_indices.size, free_indices.size),
     )
-    goal_nodes = node_map[np.flatnonzero(goal_grid)]
-    goal_nodes = goal_nodes[goal_nodes >= 0]
+    goal_node = int(node_map[goal_index])
     costs = np.full(shape, np.inf, dtype=np.float32)
-    if goal_nodes.size:
-        distances = dijkstra(
-            graph,
-            directed=False,
-            indices=goal_nodes,
-            min_only=True,
-        )
-        costs.ravel()[free_indices] = distances.astype(np.float32)
+    distances = dijkstra(graph, directed=False, indices=goal_node)
+    costs.ravel()[free_indices] = distances.astype(np.float32)
     return costs, lower, float(resolution), occupancy
 
 
@@ -135,7 +122,8 @@ def interpolate_cost(costs, origin, resolution, position):
                     continue
                 weight = float(np.prod(np.where(
                     np.array([dx, dy, dz], dtype=bool),
-                    fraction, 1.0 - fraction,
+                    fraction,
+                    1.0 - fraction,
                 )))
                 cost = float(costs[tuple(index)])
                 if np.isfinite(cost):

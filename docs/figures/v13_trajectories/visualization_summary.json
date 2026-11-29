@@ -1,0 +1,53 @@
+[
+  {
+    "success": true,
+    "target_speed_knots": 50.0,
+    "seed": 4000,
+    "steps": 628,
+    "duration_s": 62.800000000000004,
+    "path_length_m": 902.1880634147958,
+    "final_distance_to_goal_m": 11.582845109962935,
+    "goal_radius_m": 12.0,
+    "min_terrain_clearance_m": 10.268228103327612,
+    "max_abs_pitch_deg": 5.669318345354009,
+    "max_abs_yaw_rate_deg_s": 14.405735100508528,
+    "max_lat_accel_mps2": 4.339998245239258,
+    "max_speed_knots": 45.19690034140646,
+    "source": "output_model/seabed_ppo_v13/paired_eval_160/trajectories/speed50_seed4000.npz",
+    "image": "docs/figures/v13_trajectories/speed50_seed4000_diagnostics.png"
+  },
+  {
+    "success": false,
+    "target_speed_knots": 50.0,
+    "seed": 4028,
+    "steps": 486,
+    "duration_s": 48.6,
+    "path_length_m": 730.6279587667566,
+    "final_distance_to_goal_m": 252.64197125006504,
+    "goal_radius_m": 12.0,
+    "min_terrain_clearance_m": -0.06245559321174085,
+    "max_abs_pitch_deg": 9.622124246246537,
+    "max_abs_yaw_rate_deg_s": 13.022145254009471,
+    "max_lat_accel_mps2": 4.072680950164795,
+    "max_speed_knots": 45.42100653536689,
+    "source": "output_model/seabed_ppo_v13/paired_eval_160/trajectories/speed50_seed4028.npz",
+    "image": "docs/figures/v13_trajectories/speed50_seed4028_diagnostics.png"
+  },
+  {
+    "success": false,
+    "target_speed_knots": 50.0,
+    "seed": 4060,
+    "steps": 800,
+    "duration_s": 80.0,
+    "path_length_m": 1275.149959307289,
+    "final_distance_to_goal_m": 33.110169002722614,
+    "goal_radius_m": 12.0,
+    "min_terrain_clearance_m": 15.28146469687967,
+    "max_abs_pitch_deg": 8.570844138625095,
+    "max_abs_yaw_rate_deg_s": 33.87789157740608,
+    "max_lat_accel_mps2": 7.481873035430908,
+    "max_speed_knots": 43.99331139632011,
+    "source": "output_model/seabed_ppo_v13/paired_eval_160/trajectories/speed50_seed4060.npz",
+    "image": "docs/figures/v13_trajectories/speed50_seed4060_diagnostics.png"
+  }
+]

@@ -25,7 +25,7 @@ digraph PolicyArchitecture {
   ];
 
   observations [
-    label="观测输入\n声呐历史 3 × 6 × 12 × 48\n状态标量 target(4) + path(5) + motion(7)",
+    label="学生观测输入\n声呐历史 8 × 6 × 12 × 48\n状态标量 target(4) + motion(8)\n不含路径、完整高度场或地形真值",
     width=7.6,
     fillcolor="#EFF6FF",
     color="#93C5FD"
@@ -36,7 +36,7 @@ digraph PolicyArchitecture {
     color="#818CF8"
   ];
   state_encoder [
-    label="状态编码器\n16 → 128 → 128\n两层 MLP",
+    label="状态编码器\n12 → 128 → 128\n两层 MLP",
     fillcolor="#DCFCE7",
     color="#4ADE80"
   ];
@@ -47,22 +47,23 @@ digraph PolicyArchitecture {
     color="#94A3B8"
   ];
   actor [
-    label="BC Actor\n基础动作均值\nPPO 阶段冻结",
+    label="Actor（全量微调）\n特征 CNN/LSTM + Policy MLP\n动作均值 + log_std",
     fillcolor="#FFF7ED",
     color="#FDBA74"
   ];
   critic [
-    label="Critic\n状态价值 V(s)\nPPO 阶段训练",
+    label="Critic\n状态价值 V(s)\n特征 detach，独立 lr",
     fillcolor="#F5F3FF",
     color="#C4B5FD"
   ];
-  residual [
-    label="残差动作头\n零初始化\n缩放 0.15",
+  anchor [
+    label="BC 锚定\n冻结 BC 副本\nλ 0.3 → 0.02",
+    shape=note,
     fillcolor="#FEF2F2",
     color="#FCA5A5"
   ];
   warmup [
-    label="Critic warmup\n前 10k 步只训练 Critic\n之后开放残差更新",
+    label="Critic warmup\n前 50k 步只训 Critic\nEV ≥ 0.5 后开放 Actor\n（上限 150k）",
     shape=note,
     fillcolor="#FAF5FF",
     color="#D8B4FE"
@@ -84,13 +85,14 @@ digraph PolicyArchitecture {
     critic;
   }
   fusion -> actor;
-  fusion -> critic;
+  fusion -> critic [label="value 分支 detach"];
   {
     rank=same;
-    residual;
+    anchor;
     warmup;
   }
-  actor -> residual -> action;
+  actor -> action;
+  anchor -> actor [style=dashed];
   warmup -> critic [style=dashed];
-  warmup -> residual [style=dashed];
+  warmup -> actor [style=dashed];
 }

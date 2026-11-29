@@ -2,8 +2,9 @@
 import numpy as np
 
 
-def teacher_action(observation, path=None):
-    path_observation = observation["path"] if path is None else path
+def teacher_action(observation, path):
+    """Generate a teacher action from student observations and private path."""
+    path_observation = np.asarray(path, dtype=np.float32)
     path_yaw = float(path_observation[1])
     path_pitch = float(path_observation[0])
     cross_track = float(path_observation[4])

@@ -9,7 +9,7 @@ from kinematic_uuv.env import KNOT_MPS
 from kinematic_uuv.terrain import SeabedTerrain
 
 
-def _draw_sphere(ax, center, radius, color, label, alpha=0.2):
+def _draw_goal_marker(ax, center, radius, color, label, alpha=0.2):
     u = np.linspace(0.0, 2.0 * np.pi, 18)
     v = np.linspace(0.0, np.pi, 12)
     x = center[0] + radius * np.outer(np.cos(u), np.sin(v))
@@ -26,44 +26,41 @@ def _make_animation(data, args):
     position = np.asarray(data["position"], dtype=float)
     speed = np.asarray(data["speed"], dtype=float)
     rotation = np.asarray(data["roll_pitch_yaw"], dtype=float)
-    obstacles = np.asarray(data["obstacles"], dtype=float)
-    terrain = (
-        SeabedTerrain(
-            data["terrain_height"], data["terrain_x"], data["terrain_y"]
-        )
-        if "terrain_height" in data
-        and np.asarray(data["terrain_height"]).size > 0
-        else None
+    if (
+        "terrain_height" not in data
+        or np.asarray(data["terrain_height"]).size == 0
+    ):
+        raise ValueError("trajectory does not contain seabed terrain data")
+    terrain = SeabedTerrain(
+        data["terrain_height"], data["terrain_x"], data["terrain_y"]
     )
     goal = np.asarray(data["goal"], dtype=float)
     goal_radius = float(data.get("goal_radius_m", 5.0))
+    uuv_length = float(data.get("uuv_length_m", 2.0))
+    uuv_diameter = float(data.get("uuv_diameter_m", 0.32))
     dt = float(data.get("dt", args.dt))
     total_frames = len(position)
     end_step = min(total_frames - 1, args.end_step if args.end_step else total_frames - 1)
     start_step = max(0, min(args.start_step, end_step))
     frame_indices = np.arange(start_step, end_step + 1, args.stride)
     time = np.arange(total_frames) * dt
-    trail_frames = max(1, int(args.trail_seconds / dt))
+    trail_frames = max(1, int(args.trail_seconds / dt)) if args.trail_seconds else None
 
     fig = plt.figure(figsize=(15, 8), constrained_layout=True)
-    grid = fig.add_gridspec(1, 2, width_ratios=(2.0, 1.0))
-    ax3d = fig.add_subplot(grid[0, 0], projection="3d")
-    ax_speed = fig.add_subplot(grid[0, 1])
+    grid = fig.add_gridspec(3, 2, width_ratios=(1.3, 1), height_ratios=(2.2, 1, 1))
+    ax3d = fig.add_subplot(grid[:, 0], projection="3d")
+    plan = fig.add_subplot(grid[0, 1])
+    ax_speed = fig.add_subplot(grid[1, 1])
 
-    if terrain is not None:
-        grid_x, grid_y = np.meshgrid(terrain.x_axis, terrain.y_axis)
-        ax3d.plot_surface(
-            grid_x, grid_y, terrain.height_grid,
-            cmap="terrain", linewidth=0, alpha=0.72,
-        )
-    else:
-        for index, obstacle in enumerate(obstacles):
-            _draw_sphere(
-                ax3d, obstacle[:3], float(obstacle[3]), "orange",
-                "obstacle" if index == 0 else "_nolegend_",
-            )
-    _draw_sphere(ax3d, goal, goal_radius, "limegreen", "goal", alpha=0.28)
-    ax3d.scatter(*position[start_step], color="black", s=45, label="start")
+    grid_x, grid_y = np.meshgrid(terrain.x_axis, terrain.y_axis)
+    ax3d.plot_surface(
+        grid_x, grid_y, terrain.height_grid,
+        cmap="terrain", linewidth=0, alpha=0.72, rstride=1, cstride=1,
+    )
+    _draw_goal_marker(
+        ax3d, goal, goal_radius, "limegreen", "goal", alpha=0.28
+    )
+    ax3d.scatter(*position[0], color="black", s=45, label="start")
     ax3d.scatter(*position[end_step], color="red", s=45, label="end")
     trail, = ax3d.plot([], [], [], color="royalblue", linewidth=2.0,
                         label="traveled path")
@@ -72,8 +69,6 @@ def _make_animation(data, args):
     ax3d.set_xlabel("x (m)")
     ax3d.set_ylabel("y (m)")
     ax3d.set_zlabel("z (m)")
-    if terrain is None:
-        ax3d.invert_zaxis()
     ax3d.view_init(elev=args.elevation, azim=args.azimuth)
 
     bounds_parts = [
@@ -81,21 +76,35 @@ def _make_animation(data, args):
         goal[None, :] - goal_radius,
         goal[None, :] + goal_radius,
     ]
-    if terrain is not None:
-        bounds_parts.append(np.array([
-            [terrain.x_axis[0], terrain.y_axis[0], 0.0],
-            [terrain.x_axis[-1], terrain.y_axis[-1],
-             float(terrain.height_grid.max())],
-        ]))
-    elif len(obstacles):
-        bounds_parts.extend([
-            obstacles[:, :3] - obstacles[:, 3:4],
-            obstacles[:, :3] + obstacles[:, 3:4],
-        ])
+    bounds_parts.append(np.array([
+        [terrain.x_axis[0], terrain.y_axis[0], 0.0],
+        [terrain.x_axis[-1], terrain.y_axis[-1],
+         float(terrain.height_grid.max())],
+    ]))
     plot_bounds = np.vstack(bounds_parts)
     spans = np.maximum(plot_bounds.max(axis=0) - plot_bounds.min(axis=0), 1e-6)
     ax3d.set_box_aspect(spans)
     ax3d.legend(loc="upper left", fontsize=8)
+
+    plan.contourf(grid_x, grid_y, terrain.height_grid, levels=24, cmap="terrain", alpha=0.65)
+    plan.scatter(*position[0, :2], color="black", s=22, label="Start")
+    plan.scatter(*goal[:2], marker="*", s=145, color="gold", edgecolor="black", label="Goal", zorder=5)
+    plan_path, = plan.plot([], [], color="royalblue", lw=2)
+    plan_marker, = plan.plot([], [], "o", color="crimson", markersize=5)
+    limits = np.vstack((position[:, :2], goal[:2]))
+    plan.set(xlim=(limits[:, 0].min()-50, limits[:, 0].max()+50),
+             ylim=(limits[:, 1].min()-50, limits[:, 1].max()+50),
+             aspect="equal", xlabel="x (m)", ylabel="y (m)", title="Route and goal (top view)")
+    plan.legend(loc="best", fontsize=8)
+
+    clearance_cursor = None
+    if "clearance_m" in data:
+        gap = fig.add_subplot(grid[2, 1], sharex=ax_speed)
+        gap.plot(time[start_step:end_step+1], data["clearance_m"][start_step:end_step+1])
+        gap.axhline(0, color="black", ls="--", lw=1)
+        clearance_cursor = gap.axvline(time[start_step], color="red")
+        gap.set(xlabel="time (s)", ylabel="body clearance (m)")
+        gap.grid(alpha=0.3)
 
     ax_speed.plot(time, speed / KNOT_MPS, color="royalblue",
                   label="actual speed")
@@ -118,7 +127,11 @@ def _make_animation(data, args):
 
     def update(frame):
         index = int(frame_indices[frame])
-        trail_start = max(start_step, index - trail_frames)
+        trail_start = max(0, index - trail_frames) if trail_frames else 0
+        plan_path.set_data(position[:index+1, 0], position[:index+1, 1])
+        plan_marker.set_data([position[index, 0]], [position[index, 1]])
+        if clearance_cursor is not None:
+            clearance_cursor.set_xdata([time[index], time[index]])
         trail.set_data(
             position[trail_start:index + 1, 0],
             position[trail_start:index + 1, 1],
@@ -137,7 +150,8 @@ def _make_animation(data, args):
             -np.sin(pitch),
         ])
         orientation_arrow[0] = ax3d.quiver(
-            *position[index], *direction, length=10.0, color="crimson",
+            *position[index], *direction, length=uuv_length,
+            color="crimson",
             normalize=True,
         )
         speed_cursor.set_xdata([time[index], time[index]])
@@ -145,7 +159,8 @@ def _make_animation(data, args):
             f"t={time[index]:6.2f}s  step={index:4d}  "
             f"speed={speed[index] / KNOT_MPS:5.1f}kn  "
             f"pitch={np.rad2deg(pitch):6.2f}deg  "
-            f"yaw={np.rad2deg(yaw):7.2f}deg"
+            f"yaw={np.rad2deg(yaw):7.2f}deg  "
+            f"body={uuv_length:.2f}x{uuv_diameter:.2f}m"
         )
         ax3d.set_title(
             f"{args.trajectory.stem}  t={time[index]:.1f}s"
@@ -170,7 +185,7 @@ def main():
                         help="play every Nth recorded frame")
     parser.add_argument("--speed", type=float, default=1.0,
                         help="playback speed multiplier")
-    parser.add_argument("--trail-seconds", type=float, default=8.0)
+    parser.add_argument("--trail-seconds", type=float, help="limit the 3D trail (default: full history)")
     parser.add_argument("--start-step", type=int, default=0)
     parser.add_argument("--end-step", type=int)
     parser.add_argument("--dt", type=float, default=0.1,
@@ -184,7 +199,7 @@ def main():
     args = parser.parse_args()
     if not args.trajectory.is_file():
         parser.error(f"trajectory does not exist: {args.trajectory}")
-    if args.stride <= 0 or args.speed <= 0.0 or args.trail_seconds <= 0.0:
+    if args.stride <= 0 or args.speed <= 0.0 or (args.trail_seconds is not None and args.trail_seconds <= 0):
         parser.error("stride, speed and trail-seconds must be positive")
 
     if args.save:

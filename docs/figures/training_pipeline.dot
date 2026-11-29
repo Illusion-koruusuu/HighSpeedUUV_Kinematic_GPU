@@ -27,22 +27,22 @@ digraph TrainingPipeline {
   ];
 
   scene [
-    label="1  场景与仿真\n300–450 个全空间障碍；4–22 m\n动态障碍 1–10 kn；GPU 声呐\n速度、加速度、转弯和俯仰约束",
+    label="1  静态海床地形\n18–30 个山体；高度 ≤ 62 m\n650–900 m；参考高度 30 m\n12 m 捕获半径；保持定深巡航",
     fillcolor="#FFF7ED",
     color="#FDBA74"
   ];
   teacher_bc [
-    label="2  教师与模仿学习\n动态 Dijkstra + 比例/阻尼闭环控制\nBC 学习成功轨迹\nDAgger 用教师纠正学生访问状态",
+    label="2  教师与 BC/DAgger\n地形 Dijkstra 只供教师使用\nBC + DAgger 学习成功轨迹\n学生仅看声呐历史、目标和自身状态",
     fillcolor="#ECFDF5",
     color="#86EFAC"
   ];
   ppo [
-    label="3  LSTM + 残差 PPO\n3 帧声呐历史提取动态信息\n冻结 BC 主策略，只学习小幅修正\n先训练 Critic，再开放残差动作",
+    label="3  全量 PPO 微调\n8 帧声呐历史；Dijkstra 势 + 终端 50 m 距离势\nCritic warmup → EV ≥ 0.5 后开放 Actor\nBC 锚 0.3→0.02；actor 1e-5 / critic 3e-4",
     fillcolor="#FEF2F2",
     color="#FCA5A5"
   ];
   eval [
-    label="4  评估与可视化\n成功率、碰撞、越界、超时\n速度跟踪、净距和控制约束\n轨迹诊断图、实时播放和 HoloOcean 回放",
+    label="4  地形评估与可视化\n200 开发地形 + 160 独立地形配对\n成功、碰撞、越界、超时\n深度误差、速度、净距、轨迹诊断",
     fillcolor="#EFF6FF",
     color="#93C5FD"
   ];

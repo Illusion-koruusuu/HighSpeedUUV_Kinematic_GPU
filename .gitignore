@@ -17,6 +17,7 @@ runs/
 output_model/
 tmp/
 *.log
+nohup.out
 *.csv
 *.pkl
 *.npz

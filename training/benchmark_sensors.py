@@ -12,12 +12,16 @@ from kinematic_uuv.env import KinematicUUVEnv
 from kinematic_uuv.teacher import teacher_action
 
 
-def benchmark_backend(backend, sensor_device, min_obstacles, max_obstacles,
-                      steps, warmup, seed):
+def benchmark_backend(backend, sensor_device, steps, warmup, seed,
+                      terrain_resolution=20.0, min_terrain_peaks=18,
+                      max_terrain_peaks=30):
     env = KinematicUUVEnv(
         max_steps=steps + warmup + 10,
-        scene_type="spheres",
-        obstacle_count_range=(min_obstacles, max_obstacles),
+        terrain_resolution=terrain_resolution,
+        terrain_peak_count_range=(
+            min_terrain_peaks,
+            max_terrain_peaks,
+        ),
         sensor_backend=backend,
         sensor_device=sensor_device,
     )
@@ -25,7 +29,10 @@ def benchmark_backend(backend, sensor_device, min_obstacles, max_obstacles,
         observation, _ = env.reset(seed=seed)
         for _ in range(warmup):
             observation, _, terminated, truncated, _ = env.step(
-                teacher_action(observation)
+                teacher_action(
+                    observation,
+                    env.teacher_path_observation(),
+                )
             )
             if terminated or truncated:
                 observation, _ = env.reset(seed=seed)
@@ -36,7 +43,10 @@ def benchmark_backend(backend, sensor_device, min_obstacles, max_obstacles,
         completed = 0
         for _ in range(steps):
             observation, _, terminated, truncated, _ = env.step(
-                teacher_action(observation)
+                teacher_action(
+                    observation,
+                    env.teacher_path_observation(),
+                )
             )
             completed += 1
             if terminated or truncated:
@@ -49,7 +59,8 @@ def benchmark_backend(backend, sensor_device, min_obstacles, max_obstacles,
     return {
         "sensor_backend": backend,
         "sensor_device": sensor_device if backend == "gpu" else "cpu",
-        "obstacles": len(env.obstacles),
+        "terrain_resolution_m": terrain_resolution,
+        "terrain_peak_range": [min_terrain_peaks, max_terrain_peaks],
         "steps": completed,
         "elapsed_s": elapsed,
         "steps_per_s": completed / max(elapsed, 1e-9),
@@ -58,8 +69,9 @@ def benchmark_backend(backend, sensor_device, min_obstacles, max_obstacles,
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--min-obstacles", type=int, default=100)
-    parser.add_argument("--max-obstacles", type=int, default=150)
+    parser.add_argument("--terrain-resolution", type=float, default=20.0)
+    parser.add_argument("--min-terrain-peaks", type=int, default=18)
+    parser.add_argument("--max-terrain-peaks", type=int, default=30)
     parser.add_argument("--steps", type=int, default=300)
     parser.add_argument("--warmup", type=int, default=20)
     parser.add_argument("--seed", type=int, default=3000)
@@ -67,17 +79,25 @@ def main():
     parser.add_argument("--output", type=Path,
                         default=Path("runs/sensor_benchmark"))
     args = parser.parse_args()
-    if min(args.steps, args.warmup) < 0 or args.min_obstacles < 0:
-        parser.error("steps, warmup and obstacle counts must be nonnegative")
-    if args.max_obstacles < args.min_obstacles:
-        parser.error("invalid obstacle range")
+    if min(args.steps, args.warmup, args.min_terrain_peaks) < 0:
+        parser.error("steps, warmup and terrain peaks must be nonnegative")
+    if args.max_terrain_peaks < args.min_terrain_peaks:
+        parser.error("invalid terrain peak range")
+    if args.terrain_resolution <= 0.0:
+        parser.error("terrain-resolution must be positive")
 
     results = []
     for backend in ("cpu", "gpu"):
         print(f"Benchmarking sensor backend: {backend}", flush=True)
         results.append(benchmark_backend(
-            backend, args.sensor_device, args.min_obstacles,
-            args.max_obstacles, args.steps, args.warmup, args.seed,
+            backend,
+            args.sensor_device,
+            args.steps,
+            args.warmup,
+            args.seed,
+            terrain_resolution=args.terrain_resolution,
+            min_terrain_peaks=args.min_terrain_peaks,
+            max_terrain_peaks=args.max_terrain_peaks,
         ))
     cpu_fps = results[0]["steps_per_s"]
     for result in results:

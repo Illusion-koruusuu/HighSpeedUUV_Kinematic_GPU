@@ -15,44 +15,26 @@ from stable_baselines3.common.logger import configure
 from stable_baselines3.common.monitor import Monitor
 from stable_baselines3.common.vec_env import DummyVecEnv, SubprocVecEnv, VecNormalize
 
+from kinematic_uuv.checkpoint import load_ppo
 from kinematic_uuv.env import KNOT_MPS, KinematicUUVEnv
+from kinematic_uuv.gpu_batch_env import GpuTerrainVectorEnv
 from kinematic_uuv.policy import BoundedActorCriticPolicy, SonarCNNFeaturesExtractor
+from kinematic_uuv.ppo import ResidualPPO
 from kinematic_uuv.runtime import configure_torch, resolve_device
-from training.dagger import collect_dagger_dataset
+from training.dagger import (
+    collect_dagger_dataset,
+    collect_dagger_dataset_batched,
+)
 from training.teacher_data import collect_teacher_dataset
 
 
 ACTION_DISTRIBUTION = "squashed_diag_gaussian"
-OBSERVATION_TYPE = "kinematic_sonar_path_v1"
-OBSERVATION_TYPE_LSTM = "kinematic_sonar_lstm_path_v2"
-OBSERVATION_TYPE_GOAL = "kinematic_sonar_goal_v2"
-OBSERVATION_TYPE_LSTM_GOAL = "kinematic_sonar_lstm_goal_v3"
 OBSERVATION_TYPE_LSTM_SEABED = "kinematic_sonar_lstm_seabed_v4"
+DEFAULT_ACTION_WEIGHTS = (1.0, 2.0, 4.0)
 
 
 def knots(values):
     return tuple(float(value) * KNOT_MPS for value in values)
-
-
-def _observation_type(sonar_history_length,
-                      include_path_observation=True,
-                      scene_type="spheres",
-                      include_depth_error_observation=False):
-    return (
-        OBSERVATION_TYPE_LSTM_SEABED
-        if (
-            sonar_history_length > 0
-            and scene_type == "terrain"
-            and include_depth_error_observation
-        )
-        else OBSERVATION_TYPE_LSTM_GOAL
-        if sonar_history_length > 0 and not include_path_observation
-        else OBSERVATION_TYPE_GOAL
-        if not include_path_observation
-        else OBSERVATION_TYPE_LSTM
-        if sonar_history_length > 0
-        else OBSERVATION_TYPE
-    )
 
 
 def _environment(cruise_speed_range, **kwargs):
@@ -70,19 +52,11 @@ def _run_metadata(args, env, full_speed_range, device):
             else "pure_ppo"
         ),
         "policy_action_distribution": ACTION_DISTRIBUTION,
-        "observation_type": _observation_type(
-            args.sonar_history_length,
-            env.include_path_observation,
-            env.scene_type,
-            env.include_depth_error_observation,
-        ),
+        "observation_type": OBSERVATION_TYPE_LSTM_SEABED,
         "training_status": "running",
-        "scene_type": env.scene_type,
-        "bc_scene_motion": "static" if args.bc_steps else None,
-        "ppo_scene_motion": env.obstacle_motion,
         "ppo_uses_dijkstra": env.use_dijkstra,
-        "include_path_observation": env.include_path_observation,
         "ppo_reward_mode": env.reward_mode,
+        "dijkstra_potential_scale": env.dijkstra_potential_scale,
         "distance_potential_scale": env.distance_potential_scale,
         "training_args": {
             key: str(value) if isinstance(value, Path) else value
@@ -94,8 +68,15 @@ def _run_metadata(args, env, full_speed_range, device):
         "n_steps": args.n_steps,
         "batch_size": args.batch_size,
         "learning_rate": args.learning_rate,
-        "bc_finetune_learning_rate": args.bc_finetune_learning_rate,
+        "bc_action_weights": [
+            args.bc_speed_weight,
+            args.bc_yaw_weight,
+            args.bc_pitch_weight,
+        ],
+        "bc_near_goal_weight": args.bc_near_goal_weight,
+        "bc_near_goal_distance_m": args.bc_near_goal_distance,
         "episode_steps": args.episode_steps,
+        "terminal_timeout": args.terminal_timeout,
         "dt": env.dt,
         "speed_min_mps": env.speed_min,
         "speed_max_mps": env.speed_max,
@@ -108,15 +89,10 @@ def _run_metadata(args, env, full_speed_range, device):
         "min_turn_radius_m": env.min_turn_radius,
         "max_pitch_rate_rad_s": env.max_pitch_rate,
         "max_pitch_rad": env.max_pitch,
+        "uuv_length_m": env.uuv_length,
+        "uuv_diameter_m": env.uuv_diameter,
+        "uuv_collision_radius_m": env.uuv_radius,
         "goal_radius_m": env.goal_radius,
-        "obstacle_count_range": (
-            [env.obstacle_count_min, env.obstacle_count_max]
-            if env.scene_type == "spheres" else None
-        ),
-        "obstacle_radius_range_m": (
-            [env.obstacle_radius_min, env.obstacle_radius_max]
-            if env.scene_type == "spheres" else None
-        ),
         "terrain_resolution_m": env.terrain_resolution,
         "terrain_peak_count_range": [
             env.terrain_peak_count_min, env.terrain_peak_count_max
@@ -126,23 +102,20 @@ def _run_metadata(args, env, full_speed_range, device):
         "terrain_safety_margin_m": env.terrain_safety_margin,
         "terrain_goal_clearance_m": env.terrain_goal_clearance,
         "terrain_cruise_height_m": env.terrain_cruise_height,
-        "include_depth_error_observation":
-            env.include_depth_error_observation,
         "depth_hold_weight": env.depth_hold_weight,
         "depth_hold_scale_m": env.depth_hold_scale,
-        "obstacle_distribution": env.obstacle_distribution,
-        "obstacle_motion": env.obstacle_motion,
-        "obstacle_speed_range_mps": [
-            env.obstacle_speed_min,
-            env.obstacle_speed_max,
-        ],
-        "obstacle_turn_rate_rad_s": env.obstacle_turn_rate_rad_s,
-        "dijkstra_replan_steps": env.dijkstra_replan_steps,
         "sonar_history_length": env.sonar_history_length,
         "sonar_history_stride": env.sonar_history_stride,
         "residual_policy": args.residual_policy,
         "residual_scale": args.residual_scale,
+        "residual_head": "mlp" if args.residual_policy else None,
+        "bc_anchor_weight": args.bc_anchor_weight,
+        "bc_anchor_final_weight": args.bc_anchor_final_weight,
+        "bc_anchor_decay_steps": args.bc_anchor_decay_steps,
+        "critic_learning_rate": args.critic_learning_rate,
         "critic_warmup_steps": args.critic_warmup_steps,
+        "critic_warmup_ev": args.critic_warmup_ev,
+        "critic_warmup_max_steps": args.critic_warmup_max_steps,
         "resume_model": (
             str(args.resume_model) if args.resume_model is not None else None
         ),
@@ -153,19 +126,24 @@ def _run_metadata(args, env, full_speed_range, device):
         "planning_bounds_m": [env.planning_bounds[0].tolist(),
                               env.planning_bounds[1].tolist()],
         "dijkstra_resolution_m": env.dijkstra_resolution,
-        "dijkstra_potential_scale": env.dijkstra_potential_scale,
         "reward_gamma": env.reward_gamma,
         "gamma": args.gamma,
-        "path_refresh_steps": env.path_refresh_steps,
-        "speed_curriculum": args.speed_curriculum,
         "target_speed_knots": args.target_speed_knots,
         "dagger_rounds": args.dagger_rounds,
+        "dagger_max_data_steps": args.dagger_max_data_steps,
         "dagger_steps": args.dagger_steps,
         "dagger_epochs": args.dagger_epochs,
+        "dagger_gpu": args.dagger_gpu,
+        "dagger_envs": args.dagger_envs,
+        "eval_seed": args.eval_seed,
         "eval_speeds_knots": args.eval_speeds_knots,
         "eval_episodes_per_speed": args.eval_episodes,
+        "ppo_early_stop_start_step": args.ppo_early_stop_start_step,
+        "ppo_early_stop_patience": args.ppo_early_stop_patience,
         "device": str(device),
         "torch_threads": args.torch_threads,
+        "batched_gpu_env": args.batched_gpu_env,
+        "prefetch_workers": args.prefetch_workers,
         "csv_dir": "csv",
     }
 
@@ -196,6 +174,91 @@ def _initialize_action_bias(model, speed_action):
         model.policy.action_net.bias[0] = preactivation
 
 
+def _configure_resumed_ppo(model, args):
+    """Apply the new experiment's PPO budget to a loaded BC checkpoint."""
+    model.n_steps = int(args.n_steps)
+    model.batch_size = int(args.batch_size)
+    model.n_epochs = int(args.n_epochs)
+    model.gamma = float(args.gamma)
+    model.gae_lambda = float(args.gae_lambda)
+    model.ent_coef = float(args.ent_coef)
+    model.max_grad_norm = 0.5
+    model.target_kl = float(args.target_kl)
+    model.learning_rate = float(args.learning_rate)
+    model._setup_lr_schedule()
+    model.rollout_buffer = model.rollout_buffer_class(
+        model.n_steps,
+        model.observation_space,
+        model.action_space,
+        device=model.device,
+        gamma=model.gamma,
+        gae_lambda=model.gae_lambda,
+        n_envs=model.n_envs,
+        **model.rollout_buffer_kwargs,
+    )
+
+
+def _configure_parameter_groups(model, actor_lr, critic_lr):
+    """Give the actor and critic independent Adam learning rates."""
+    policy = model.policy
+    actor_params = []
+    actor_ids = set()
+
+    def collect(module):
+        if module is None:
+            return
+        for parameter in module.parameters():
+            if id(parameter) in actor_ids:
+                continue
+            actor_ids.add(id(parameter))
+            actor_params.append(parameter)
+
+    collect(policy.features_extractor)
+    collect(policy.mlp_extractor.policy_net)
+    collect(policy.action_net)
+    collect(getattr(policy, "residual_action_net", None))
+    actor_params.append(policy.log_std)
+    actor_ids.add(id(policy.log_std))
+    critic_params = [
+        parameter for parameter in policy.parameters()
+        if id(parameter) not in actor_ids
+    ]
+    policy.optimizer = policy.optimizer_class(
+        [
+            {
+                "params": actor_params,
+                "lr": float(actor_lr),
+                "base_lr": float(actor_lr),
+            },
+            {
+                "params": critic_params,
+                "lr": float(critic_lr),
+                "base_lr": float(critic_lr),
+            },
+        ],
+        **(policy.optimizer_kwargs or {}),
+    )
+    model.learning_rate = float(actor_lr)
+    model._setup_lr_schedule()
+
+
+def _copy_compatible_policy_state(source_model, target_model):
+    """Copy BC backbone weights while leaving a new residual head at zero."""
+    source_state = source_model.policy.state_dict()
+    target_state = target_model.policy.state_dict()
+    copied = []
+    skipped = []
+    with torch.no_grad():
+        for name, target_value in target_state.items():
+            source_value = source_state.get(name)
+            if source_value is None or source_value.shape != target_value.shape:
+                skipped.append(name)
+                continue
+            target_value.copy_(source_value)
+            copied.append(name)
+    return copied, skipped
+
+
 class _ConcatObservationView:
     """Index several observation arrays without copying their contents."""
 
@@ -210,6 +273,15 @@ class _ConcatObservationView:
         return int(self.ends[-1])
 
     def __getitem__(self, indices):
+        trailing = ()
+        if isinstance(indices, tuple):
+            if not indices:
+                raise IndexError("empty index tuple")
+            indices, *remaining = indices
+            trailing = tuple(remaining)
+        if isinstance(indices, slice):
+            indices = np.arange(len(self))[indices]
+        scalar = np.ndim(indices) == 0
         flat = np.asarray(indices, dtype=np.intp).reshape(-1)
         output = np.empty((flat.size,) + self.shape[1:], dtype=self.dtype)
         start = 0
@@ -218,9 +290,11 @@ class _ConcatObservationView:
             if selected.any():
                 output[selected] = part[flat[selected] - start]
             start = int(end)
-        if np.asarray(indices).ndim == 0:
-            return output[0]
-        return output.reshape(np.shape(indices) + self.shape[1:])
+        if scalar:
+            result = output[0]
+            return result[trailing] if trailing else result
+        result = output.reshape(np.shape(indices) + self.shape[1:])
+        return result[(slice(None),) + trailing] if trailing else result
 
 
 class _ConcatDataset:
@@ -269,8 +343,10 @@ def _copy_policy_state(model):
 def _selection_key(result):
     return (
         float(result["success_rate"]),
-        -float(result["mean_final_distance_m"]),
         -float(result["collision_rate"]),
+        -float(result["mean_depth_error_m"]),
+        -float(result["mean_final_depth_error_m"]),
+        -float(result["mean_final_distance_m"]),
     )
 
 
@@ -285,14 +361,24 @@ def _evaluate(model, eval_env, episodes, seed, speeds_knots):
             episode_seed = seed + episode
             eval_env.seed(episode_seed)
             observation = eval_env.reset()
+            min_distance = float(np.linalg.norm(base_env.goal - base_env.state["position"]))
             steps = 0
             info = {}
+            speed_values = []
+            depth_errors = []
+            clearances = []
             while True:
                 action, _ = model.predict(observation, deterministic=True)
                 observation, _, dones, infos = eval_env.step(action)
+                info = infos[0]
+                min_distance = min(min_distance, float(info["distance_to_goal"]))
+                speed_values.append(float(info.get("speed_mps", np.nan)))
+                depth_errors.append(float(
+                    info.get("depth_hold_error_m", np.nan)
+                ))
+                clearances.append(float(info.get("clearance_m", np.nan)))
                 steps += 1
                 if bool(dones[0]):
-                    info = infos[0]
                     break
             rows.append({
                 "speed_index": speed_index,
@@ -302,16 +388,24 @@ def _evaluate(model, eval_env, episodes, seed, speeds_knots):
                 "success": int(bool(info.get("reached", False))),
                 "collision": int(bool(info.get("collision", False))),
                 "out_of_bounds": int(bool(info.get("out_of_bounds", False))),
-                "timeout": int(not info.get("reached", False)
-                               and not info.get("collision", False)
-                               and not info.get("out_of_bounds", False)),
+                "timeout": int(info["timeout"]),
                 "steps": steps,
+                "min_distance_m": min_distance,
                 "final_distance_m": float(info.get("distance_to_goal", np.nan)),
-                "mean_speed_mps": float(info.get("speed_mps", np.nan)),
-                "clearance_m": float(info.get("clearance_m", np.nan)),
+                "mean_speed_mps": float(np.nanmean(speed_values)),
+                "mean_depth_error_m": float(np.nanmean(depth_errors)),
+                "max_depth_error_m": float(np.nanmax(depth_errors)),
+                "final_depth_error_m": float(
+                    info.get("depth_hold_error_m", np.nan)
+                ),
+                "min_clearance_m": float(np.nanmin(clearances)),
             })
     model.policy.set_training_mode(True)
     base_env.cruise_speed_override = None
+    return _evaluation_summary(rows, episodes, speeds_knots)
+
+
+def _evaluation_summary(rows, episodes, speeds_knots):
     return {
         "episodes_per_speed": episodes,
         "speeds_knots": list(speeds_knots),
@@ -320,14 +414,163 @@ def _evaluate(model, eval_env, episodes, seed, speeds_knots):
         "out_of_bounds_rate": float(np.mean([row["out_of_bounds"] for row in rows])),
         "timeout_rate": float(np.mean([row["timeout"] for row in rows])),
         "mean_final_distance_m": float(np.mean([row["final_distance_m"] for row in rows])),
+        "mean_depth_error_m": float(np.mean([
+            row["mean_depth_error_m"] for row in rows
+        ])),
+        "max_depth_error_m": float(np.max([
+            row["max_depth_error_m"] for row in rows
+        ])),
+        "mean_final_depth_error_m": float(np.mean([
+            row["final_depth_error_m"] for row in rows
+        ])),
+        "min_clearance_m": float(np.min([
+            row["min_clearance_m"] for row in rows
+        ])),
         "mean_steps": float(np.mean([row["steps"] for row in rows])),
         "rows": rows,
     }
 
 
-def _policy_action_mse(model, dataset, batch_size):
+def _evaluate_gpu(model, episodes, seed, speeds_knots, episode_steps,
+                  env_kwargs, device):
+    """Evaluate every episode in parallel on one batched GPU environment."""
+    model.policy.set_training_mode(False)
+    rows = []
+    eval_kwargs = dict(env_kwargs)
+    eval_kwargs.update(
+        use_dijkstra=False,
+        build_teacher_path=False,
+        reward_mode="euclidean",
+        sensor_backend="gpu",
+        sensor_device=str(device),
+    )
+    num_envs = max(1, int(episodes))
+    try:
+        for speed_index, speed_knots in enumerate(speeds_knots):
+            env = GpuTerrainVectorEnv(
+                num_envs,
+                episode_steps,
+                (float(speed_knots) * KNOT_MPS,) * 2,
+                tensor_device=str(device),
+                seed=int(seed),
+                env_kwargs=eval_kwargs,
+            )
+            try:
+                env.seed(int(seed))
+                observation = env.reset()
+                start = env.states[:, :3].cpu().numpy().copy()
+                goals = env.goals.cpu().numpy().copy()
+                min_distance = np.linalg.norm(start - goals, axis=1)
+                steps = np.zeros(num_envs, dtype=np.int64)
+                speed_sum = np.zeros(num_envs)
+                depth_sum = np.zeros(num_envs)
+                depth_max = np.full(num_envs, -np.inf)
+                clearance_min = np.full(num_envs, np.inf)
+                outcomes = [None] * num_envs
+                finished = np.zeros(num_envs, dtype=bool)
+                while not finished.all():
+                    action, _ = model.predict(observation, deterministic=True)
+                    observation, _, dones, infos = env.step(action)
+                    for index in range(num_envs):
+                        if finished[index]:
+                            continue
+                        info = infos[index]
+                        distance = float(info["distance_to_goal"])
+                        min_distance[index] = min(
+                            min_distance[index], distance
+                        )
+                        speed_sum[index] += float(info["speed_mps"])
+                        depth_error = float(info["depth_hold_error_m"])
+                        depth_sum[index] += depth_error
+                        depth_max[index] = max(depth_max[index], depth_error)
+                        clearance_min[index] = min(
+                            clearance_min[index],
+                            float(info["clearance_m"]),
+                        )
+                        steps[index] += 1
+                        if not dones[index]:
+                            continue
+                        finished[index] = True
+                        outcomes[index] = {
+                            "success": int(bool(info.get("reached", False))),
+                            "collision": int(bool(info.get("collision", False))),
+                            "out_of_bounds": int(bool(
+                                info.get("out_of_bounds", False)
+                            )),
+                            "timeout": int(bool(info.get("timeout", False))),
+                            "final_distance_m": float(
+                                info.get("distance_to_goal", np.nan)
+                            ),
+                            "final_depth_error_m": float(
+                                info.get("depth_hold_error_m", np.nan)
+                            ),
+                        }
+                for index in range(num_envs):
+                    outcome = outcomes[index]
+                    if outcome is None:  # pragma: no cover - defensive
+                        outcome = {
+                            "success": 0, "collision": 0,
+                            "out_of_bounds": 0, "timeout": 1,
+                            "final_distance_m": float("nan"),
+                            "final_depth_error_m": float("nan"),
+                        }
+                    steps_taken = max(int(steps[index]), 1)
+                    rows.append({
+                        "speed_index": speed_index,
+                        "episode": index,
+                        "seed": int(seed) + index,
+                        "target_speed_knots": float(speed_knots),
+                        **outcome,
+                        "steps": int(steps[index]),
+                        "min_distance_m": float(min_distance[index]),
+                        "mean_speed_mps": float(
+                            speed_sum[index] / steps_taken
+                        ),
+                        "mean_depth_error_m": float(
+                            depth_sum[index] / steps_taken
+                        ),
+                        "max_depth_error_m": float(depth_max[index]),
+                        "min_clearance_m": float(clearance_min[index]),
+                    })
+            finally:
+                env.close()
+    finally:
+        model.policy.set_training_mode(True)
+    return _evaluation_summary(rows, episodes, speeds_knots)
+
+
+def _cache_bc_observations(observations, device, chunk_size):
+    """Keep compact inputs on CUDA across epochs if the dataset fits comfortably."""
+    if device.type != "cuda":
+        return observations
+    size = sum(math.prod(array.shape) * array.dtype.itemsize
+               for array in observations.values())
+    free, _ = torch.cuda.mem_get_info(device)
+    if size > free // 5:
+        return observations
+    cached = {}
+    try:
+        for key, array in observations.items():
+            tensor = torch.empty(array.shape, device=device,
+                                 dtype=torch.from_numpy(np.empty((), dtype=array.dtype)).dtype)
+            cached[key] = tensor
+            for start in range(0, len(array), chunk_size):
+                block = slice(start, start + chunk_size)
+                tensor[block].copy_(torch.from_numpy(array[block]))
+    except torch.cuda.OutOfMemoryError:
+        return observations
+    print(f"BC CUDA observation cache: {size / (1024**3):.2f} GiB", flush=True)
+    return cached
+
+
+def _policy_action_mse(model, dataset, batch_size,
+                       action_weights=DEFAULT_ACTION_WEIGHTS, observations=None):
     policy_device = next(model.policy.parameters()).device
-    action_weights = torch.tensor([1.0, 2.0, 4.0], device=policy_device)
+    action_weights = torch.as_tensor(
+        action_weights, dtype=torch.float32, device=policy_device
+    )
+    if observations is None:
+        observations = dataset["observations"]
     targets = torch.as_tensor(dataset["actions"], device=policy_device)
     losses = []
     was_training = model.policy.training
@@ -338,11 +581,11 @@ def _policy_action_mse(model, dataset, batch_size):
                 stop = min(start + batch_size, len(targets))
                 batch = {
                     key: torch.as_tensor(
-                        dataset["observations"][key][start:stop],
+                        observations[key][start:stop],
                         dtype=torch.float32,
                         device=policy_device,
                     )
-                    for key in dataset["observations"]
+                    for key in observations
                 }
                 mean = model.policy.get_distribution(batch).distribution.mean
                 prediction = torch.tanh(mean)
@@ -354,9 +597,26 @@ def _policy_action_mse(model, dataset, batch_size):
         model.policy.set_training_mode(was_training)
 
 
+def _dataset_sample_weights(dataset, near_goal_distance,
+                            near_goal_weight):
+    """Increase imitation weight for transitions near the goal."""
+    steps = len(dataset["actions"])
+    weights = np.ones(steps, dtype=np.float32)
+    if near_goal_weight == 1.0:
+        return weights
+    target = dataset["observations"]["target"]
+    distance = np.asarray(target[:, 3], dtype=np.float32) * 1000.0
+    near_goal = distance <= float(near_goal_distance)
+    weights[near_goal] = float(near_goal_weight)
+    return weights
+
+
 def behavior_clone(model, train_data, val_data, chunk_size, epochs,
                    learning_rate, seed, eval_env, eval_speeds_knots,
-                   eval_episodes, eval_interval, patience):
+                   eval_episodes, eval_interval, patience,
+                   eval_seed=None, action_weights=DEFAULT_ACTION_WEIGHTS,
+                   near_goal_distance=100.0, near_goal_weight=1.0,
+                   sample_weight_multiplier=None):
     if hasattr(model.policy, "set_bc_mode"):
         model.policy.set_bc_mode(True)
     optimizer = torch.optim.AdamW(
@@ -367,33 +627,59 @@ def behavior_clone(model, train_data, val_data, chunk_size, epochs,
     targets = torch.as_tensor(
         train_data["actions"], dtype=torch.float32, device=policy_device
     )
-    action_weights = torch.tensor([1.0, 2.0, 4.0], device=policy_device)
+    action_weights = torch.as_tensor(
+        action_weights, dtype=torch.float32, device=policy_device
+    )
+    sample_weights = _dataset_sample_weights(
+        train_data, near_goal_distance, near_goal_weight
+    )
+    near_goal_sample_ratio = float(np.mean(sample_weights > 1.0))
+    if sample_weight_multiplier is not None:
+        multiplier = np.asarray(sample_weight_multiplier, dtype=np.float32)
+        if (multiplier.shape != sample_weights.shape
+                or not np.all(np.isfinite(multiplier) & (multiplier > 0))):
+            raise ValueError("sample weight multipliers must be positive and match training steps")
+        sample_weights *= multiplier
+    train_obs = _cache_bc_observations(train_data["observations"], policy_device, chunk_size)
+    val_obs = _cache_bc_observations(val_data["observations"], policy_device, chunk_size)
+    weights = torch.as_tensor(sample_weights, device=policy_device)
+    cached_train = torch.is_tensor(next(iter(train_obs.values())))
+    best_evaluation = None
+    evaluation_seed = seed if eval_seed is None else int(eval_seed)
     random = np.random.default_rng(seed)
     best_key = None
     best_state = None
     best_epoch = 0
     best_val_mse = float("inf")
     evaluations_without_improvement = 0
-    last_success = 0.0
+    last_success = None
     model.policy.set_training_mode(True)
     for epoch in range(epochs):
         model.policy.set_training_mode(True)
         permutation = random.permutation(steps)
+        device_order = torch.as_tensor(permutation, device=policy_device)
         train_losses = []
         for start in range(0, steps, chunk_size):
-            indices = permutation[start:start + chunk_size]
+            batch_indices = device_order[start:start + chunk_size]
+            indices = batch_indices if cached_train else permutation[start:start + chunk_size]
             shuffled = {
                 key: torch.as_tensor(
-                    train_data["observations"][key][indices],
+                    train_obs[key][indices],
                     dtype=torch.float32,
                     device=policy_device,
                 )
-                for key in train_data["observations"]
+                for key in train_obs
             }
+            batch_weights = weights[batch_indices]
             mean = model.policy.get_distribution(shuffled).distribution.mean
             prediction = torch.tanh(mean)
-            loss = torch.mean(
-                action_weights * (prediction - targets[indices]) ** 2
+            squared_error = (
+                action_weights * (prediction - targets[batch_indices]) ** 2
+            )
+            loss = (
+                squared_error * batch_weights[:, None]
+            ).sum() / (
+                batch_weights.sum() * squared_error.shape[1]
             )
             optimizer.zero_grad()
             loss.backward()
@@ -401,28 +687,45 @@ def behavior_clone(model, train_data, val_data, chunk_size, epochs,
             optimizer.step()
             train_losses.append(float(loss.detach()))
 
-        val_mse = _policy_action_mse(model, val_data, chunk_size)
-        if (epoch + 1) % eval_interval == 0 or epoch + 1 == epochs:
+        val_mse = _policy_action_mse(
+            model,
+            val_data,
+            chunk_size,
+            action_weights=action_weights, observations=val_obs,
+        )
+        evaluated = (
+            (epoch + 1) % eval_interval == 0
+            or epoch + 1 == epochs
+        )
+        if evaluated:
             evaluation = _evaluate(
-                model, eval_env, eval_episodes, seed, eval_speeds_knots
+                model,
+                eval_env,
+                eval_episodes,
+                evaluation_seed,
+                eval_speeds_knots,
             )
             last_success = evaluation["success_rate"]
-        key = (last_success, -val_mse)
-        if best_key is None or key > best_key:
-            best_key = key
-            best_epoch = epoch + 1
-            best_val_mse = val_mse
-            best_state = {
-                name: value.detach().cpu().clone()
-                for name, value in model.policy.state_dict().items()
-            }
-            evaluations_without_improvement = 0
-        elif (epoch + 1) % eval_interval == 0:
-            evaluations_without_improvement += 1
+            key = (last_success, -val_mse)
+            if best_key is None or key > best_key:
+                best_key = key
+                best_evaluation = evaluation
+                best_epoch = epoch + 1
+                best_val_mse = val_mse
+                best_state = {
+                    name: value.detach().cpu().clone()
+                    for name, value in model.policy.state_dict().items()
+                }
+                evaluations_without_improvement = 0
+            else:
+                evaluations_without_improvement += 1
+        success_text = (
+            f"{last_success:.0%}" if evaluated else "not evaluated"
+        )
         print(
             f"BC epoch {epoch + 1}/{epochs}: "
             f"train MSE={np.mean(train_losses):.6f}, "
-            f"val MSE={val_mse:.6f}, success={last_success:.0%}",
+            f"val MSE={val_mse:.6f}, success={success_text}",
             flush=True,
         )
         if evaluations_without_improvement >= patience:
@@ -435,63 +738,60 @@ def behavior_clone(model, train_data, val_data, chunk_size, epochs,
     return {
         "steps": steps,
         "epochs_completed": epoch + 1,
+        "selected_evaluation": best_evaluation,
         "best_epoch": best_epoch,
+        "best_success_rate": (
+            None if best_key is None else best_key[0]
+        ),
         "train_action_mse": float(np.mean(train_losses)),
         "validation_action_mse": best_val_mse,
+        "action_weights": {
+            "speed": float(action_weights[0]),
+            "yaw": float(action_weights[1]),
+            "pitch": float(action_weights[2]),
+        },
+        "near_goal_distance_m": float(near_goal_distance),
+        "near_goal_weight": float(near_goal_weight),
+        "near_goal_sample_ratio": near_goal_sample_ratio,
     }
-
-
-class SpeedCurriculumCallback(BaseCallback):
-    def __init__(self, target_total_steps):
-        super().__init__()
-        self.target_total_steps = max(1, int(target_total_steps))
-        self.last_stage = None
-
-    def _stage(self, progress):
-        if progress < 0.20:
-            return 1, knots((5.0, 20.0))
-        if progress < 0.40:
-            return 2, knots((10.0, 30.0))
-        if progress < 0.60:
-            return 3, knots((15.0, 40.0))
-        if progress < 0.80:
-            return 4, knots((20.0, 50.0))
-        return 5, knots((5.0, 50.0))
-
-    def _on_step(self):
-        progress = min(1.0, self.num_timesteps / self.target_total_steps)
-        stage, speed_range = self._stage(progress)
-        if stage == self.last_stage:
-            return True
-        self.training_env.env_method("set_cruise_speed_range", speed_range)
-        self.last_stage = stage
-        self.logger.record("curriculum/speed_stage", stage)
-        self.logger.record("curriculum/speed_min_knots", speed_range[0] / KNOT_MPS)
-        self.logger.record("curriculum/speed_max_knots", speed_range[1] / KNOT_MPS)
-        return True
 
 
 class BestEvalCallback(BaseCallback):
     def __init__(self, eval_env, eval_freq, episodes, speeds_knots,
-                 best_model_path, best_info_path, seed):
+                 best_model_path, best_info_path, seed,
+                 early_stop_start_step=0, early_stop_patience=0,
+                 collision_baseline=None, evaluator=None):
         super().__init__()
         self.eval_env = eval_env
+        self.evaluator = evaluator
         self.eval_freq = int(eval_freq)
         self.episodes = int(episodes)
         self.speeds_knots = tuple(speeds_knots)
         self.best_model_path = best_model_path
         self.best_info_path = best_info_path
+        self.history_path = best_info_path.with_name("ppo_eval_history.jsonl")
         self.seed = int(seed)
         self.last_eval_step = 0
         self.best_key = None
+        self.best_success_rate = None
+        self.early_stop_start_step = max(0, int(early_stop_start_step))
+        self.early_stop_patience = max(0, int(early_stop_patience))
+        self.evaluations_without_improvement = 0
+        self.collision_baseline = collision_baseline
+        self.progress_metric = "collision" if collision_baseline is not None else "success"
+        self.best_collision_rate = (
+            collision_baseline["collision_rate"] if collision_baseline is not None else None
+        )
+        self.stopped_early = False
         if best_info_path.is_file():
             try:
                 previous = json.loads(best_info_path.read_text(encoding="utf-8"))
-                self.best_key = (
-                    float(previous["success_rate"]),
-                    -float(previous["mean_final_distance_m"]),
-                    -float(previous["collision_rate"]),
-                )
+                self.best_key = _selection_key(previous)
+                self.best_success_rate = float(previous["success_rate"])
+                if collision_baseline is not None:
+                    self.best_collision_rate = min(
+                        self.best_collision_rate, previous["collision_rate"]
+                    )
             except (KeyError, TypeError, ValueError, json.JSONDecodeError):
                 self.best_key = None
 
@@ -499,65 +799,143 @@ class BestEvalCallback(BaseCallback):
         if self.num_timesteps - self.last_eval_step < self.eval_freq:
             return True
         self.last_eval_step = self.num_timesteps
-        result = _evaluate(
-            self.model, self.eval_env, self.episodes, self.seed,
-            self.speeds_knots,
-        )
+        if self.evaluator is not None:
+            result = self.evaluator(self.model)
+        else:
+            result = _evaluate(
+                self.model, self.eval_env, self.episodes, self.seed,
+                self.speeds_knots,
+            )
         result["timestep"] = int(self.num_timesteps)
+        with self.history_path.open("a", encoding="utf-8") as history:
+            history.write(json.dumps(result) + "\n")
         self.logger.record("eval/success_rate", result["success_rate"])
         self.logger.record("eval/collision_rate", result["collision_rate"])
         self.logger.record("eval/out_of_bounds_rate", result["out_of_bounds_rate"])
         self.logger.record("eval/mean_final_distance_m", result["mean_final_distance_m"])
-        key = (result["success_rate"], -result["mean_final_distance_m"],
-               -result["collision_rate"])
-        if self.best_key is None or key > self.best_key:
+        self.logger.record("eval/mean_depth_error_m", result["mean_depth_error_m"])
+        self.logger.record("eval/max_depth_error_m", result["max_depth_error_m"])
+        self.logger.record(
+            "eval/mean_final_depth_error_m",
+            result["mean_final_depth_error_m"],
+        )
+        self.logger.record("eval/min_clearance_m", result["min_clearance_m"])
+        success_improved = (
+            self.best_success_rate is None
+            or result["success_rate"] > self.best_success_rate + 1e-9
+        )
+        if success_improved:
+            self.best_success_rate = result["success_rate"]
+        key = _selection_key(result)
+        if self.collision_baseline is None:
+            save_best = self.best_key is None or key > self.best_key
+            progress = success_improved
+        else:
+            save_best = (
+                result["success_rate"] >= self.collision_baseline["success_rate"]
+                and result["collision_rate"] < self.best_collision_rate
+            )
+            if save_best:
+                self.best_collision_rate = result["collision_rate"]
+            progress = save_best
+        if self.num_timesteps >= self.early_stop_start_step:
+            if progress:
+                self.evaluations_without_improvement = 0
+            else:
+                self.evaluations_without_improvement += 1
+        self.logger.record(
+            f"eval/evaluations_without_{self.progress_metric}_improvement",
+            self.evaluations_without_improvement,
+        )
+        if save_best:
             self.best_key = key
             self.model.save(str(self.best_model_path.with_suffix("")))
             self.best_info_path.write_text(
                 json.dumps(result, indent=2) + "\n", encoding="utf-8"
             )
             print(f"New best checkpoint at {self.num_timesteps}: "
-                  f"success={result['success_rate']:.0%}", flush=True)
+                  f"success={result['success_rate']:.0%}, "
+                  f"collisions={result['collision_rate']:.0%}", flush=True)
+        if (
+            self.early_stop_patience > 0
+            and self.num_timesteps >= self.early_stop_start_step
+            and self.evaluations_without_improvement
+            >= self.early_stop_patience
+        ):
+            self.stopped_early = True
+            print(
+                "PPO early stopping after "
+                f"{self.evaluations_without_improvement} "
+                f"evaluations without {self.progress_metric} improvement",
+                flush=True,
+            )
+            return False
         return True
 
 
-class ResidualWarmupCallback(BaseCallback):
-    """Train only Critic parameters before enabling residual actions."""
+class CriticWarmupCallback(BaseCallback):
+    """Train only Critic parameters, then release the actor.
 
-    def __init__(self, warmup_steps):
+    The actor is released after ``warmup_steps`` and once the value function
+    reaches ``explained_variance``; ``max_steps`` keeps a stuck critic from
+    blocking PPO forever.
+    """
+
+    def __init__(self, warmup_steps, enable_method,
+                 explained_variance=0.0, max_steps=0):
         super().__init__()
         self.warmup_steps = max(0, int(warmup_steps))
+        self.enable_method = str(enable_method)
+        self.explained_variance = float(explained_variance)
+        self.max_steps = max(0, int(max_steps))
         self.enabled = False
 
     def _on_step(self):
         if self.enabled:
             return True
-        if self.num_timesteps >= self.warmup_steps:
-            if hasattr(self.model.policy, "enable_residual_updates"):
-                self.model.policy.enable_residual_updates()
-            self.enabled = True
-            print(
-                f"Critic warmup complete at {self.num_timesteps} steps",
-                flush=True,
+        if self.num_timesteps < self.warmup_steps:
+            return True
+        if self.explained_variance > 0.0:
+            value = self.model.logger.name_to_value.get(
+                "train/explained_variance"
             )
+            if value is None or float(value) < self.explained_variance:
+                if self.max_steps <= 0 or self.num_timesteps < self.max_steps:
+                    return True
+                print(
+                    "Critic warmup reached max steps without "
+                    f"explained_variance {self.explained_variance}; "
+                    "releasing the actor anyway",
+                    flush=True,
+                )
+        method = getattr(self.model.policy, self.enable_method, None)
+        if method is not None:
+            method()
+        self.enabled = True
+        print(
+            f"Critic warmup complete at {self.num_timesteps} steps",
+            flush=True,
+        )
         return True
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--timesteps", type=int, default=300_000)
+    parser.add_argument("--timesteps", type=int, default=1_000_000)
     parser.add_argument("--episode-steps", type=int, default=800)
     parser.add_argument(
+        "--terminal-timeout", action="store_true",
+        help="treat the episode deadline as terminal for the PPO value target",
+    )
+    parser.add_argument(
         "--n-steps", type=int, default=None,
-        help="rollout steps per worker; default targets 4096 total steps",
+        help="rollout steps per worker; default targets 8192 total steps",
     )
     parser.add_argument(
         "--batch-size", type=int, default=None,
-        help="PPO minibatch size; default is 1024 when the rollout permits it",
+        help="PPO minibatch size; default is 2048 when the rollout permits it",
     )
-    parser.add_argument("--num-envs", type=int, default=8)
-    parser.add_argument("--scene-type", choices=("terrain", "spheres"),
-                        default="terrain")
+    parser.add_argument("--num-envs", type=int, default=32)
     parser.add_argument("--terrain-resolution", type=float, default=20.0)
     parser.add_argument("--min-terrain-peaks", type=int, default=18)
     parser.add_argument("--max-terrain-peaks", type=int, default=30)
@@ -569,41 +947,69 @@ def main():
     parser.add_argument("--terrain-cruise-height", type=float, default=30.0)
     parser.add_argument("--depth-hold-weight", type=float, default=0.2)
     parser.add_argument("--depth-hold-scale", type=float, default=10.0)
-    parser.add_argument(
-        "--min-obstacles", type=int, default=300,
-        help="legacy spherical-scene option",
-    )
-    parser.add_argument(
-        "--max-obstacles", type=int, default=450,
-        help="legacy spherical-scene option",
-    )
-    parser.add_argument("--obstacle-radius-min", type=float, default=None)
-    parser.add_argument("--obstacle-radius-max", type=float, default=None)
-    parser.add_argument("--obstacle-distribution", choices=("uniform",),
-                        default="uniform")
-    parser.add_argument("--obstacle-motion", choices=("static", "random"),
-                        default="static")
-    parser.add_argument("--obstacle-speed-min-knots", type=float, default=1.0)
-    parser.add_argument("--obstacle-speed-max-knots", type=float, default=10.0)
-    parser.add_argument("--obstacle-turn-rate-rad-s", type=float, default=0.15)
-    parser.add_argument("--dijkstra-replan-steps", type=int, default=10)
     parser.add_argument("--sonar-history-length", type=int, default=8)
     parser.add_argument("--sonar-history-stride", type=int, default=4)
     parser.add_argument(
         "--residual-policy", action=argparse.BooleanOptionalAction,
-        default=True,
+        default=False,
     )
-    parser.add_argument("--residual-scale", type=float, default=0.30)
-    parser.add_argument("--critic-warmup-steps", type=int, default=30_000)
+    parser.add_argument("--residual-scale", type=float, default=0.50)
+    parser.add_argument(
+        "--bc-anchor-weight",
+        type=float,
+        default=0.3,
+        help="initial weight of the frozen-BC action anchor",
+    )
+    parser.add_argument(
+        "--bc-anchor-final-weight",
+        type=float,
+        default=0.02,
+        help="final anchor weight after the linear decay",
+    )
+    parser.add_argument(
+        "--bc-anchor-decay-steps",
+        type=int,
+        default=300_000,
+        help="reach the final anchor weight after this many steps; "
+             "0 decays over the whole run",
+    )
+    parser.add_argument(
+        "--critic-warmup-steps", type=int, default=50_000,
+        help="minimum steps that only the critic trains",
+    )
+    parser.add_argument(
+        "--critic-warmup-ev", type=float, default=0.5,
+        help="release the actor once explained variance reaches this value",
+    )
+    parser.add_argument(
+        "--critic-warmup-max-steps", type=int, default=150_000,
+        help="release the actor even without the EV target; 0 disables",
+    )
     parser.add_argument(
         "--resume-model", type=Path,
         help="initialize PPO from an existing policy and skip BC/DAgger",
     )
     parser.add_argument(
-        "--resume-log-std", type=float,
-        help="optional log standard deviation to reset after loading",
+        "--resume-log-std", type=float, default=-1.7,
+        help="log standard deviation to reset after loading a BC model; "
+             "set to 0 to keep the saved value",
     )
     parser.add_argument("--target-speed-knots", type=float, default=50.0)
+    parser.add_argument("--max-yaw-rate", type=float, default=0.8)
+    parser.add_argument("--max-yaw-accel", type=float, default=1.2)
+    parser.add_argument("--max-lat-accel", type=float, default=8.0)
+    parser.add_argument("--min-turn-radius", type=float, default=20.0)
+    parser.add_argument("--uuv-length", type=float, default=2.0)
+    parser.add_argument("--uuv-diameter", type=float, default=0.32)
+    parser.add_argument(
+        "--goal-radius", type=float, default=12.0,
+        help="capture radius; match the minimum turn radius order",
+    )
+    parser.add_argument(
+        "--reward-mode",
+        choices=("dijkstra", "euclidean"),
+        default="dijkstra",
+    )
     parser.add_argument("--dijkstra-potential-scale", type=float, default=100.0)
     parser.add_argument("--distance-potential-scale", type=float,
                         default=250.0)
@@ -611,17 +1017,28 @@ def main():
                         default="gpu")
     parser.add_argument("--sensor-device", default="cuda",
                         help="device for GPU sensor backend: cuda, cuda:0, cpu")
+    parser.add_argument(
+        "--batched-gpu-env",
+        action=argparse.BooleanOptionalAction,
+        default=True,
+        help="batch training simulation tensors on one GPU",
+    )
+    parser.add_argument(
+        "--prefetch-workers", type=int, default=8,
+        help="background processes that pre-build Dijkstra cost fields; "
+             "0 builds them in the training process",
+    )
     parser.add_argument("--device", default="cuda",
                         help="PyTorch device: cuda, cuda:0, cpu, or auto")
     parser.add_argument("--torch-threads", type=int, default=1)
     parser.add_argument("--n-epochs", type=int, default=10)
     parser.add_argument("--learning-rate", type=float, default=1e-5)
-    parser.add_argument("--bc-finetune-learning-rate", type=float, default=1e-5)
-    parser.add_argument("--ent-coef", type=float, default=0.0)
+    parser.add_argument("--critic-learning-rate", type=float, default=3e-4)
+    parser.add_argument("--ent-coef", type=float, default=0.005)
     parser.add_argument("--log-std-init", type=float, default=-2.5)
     parser.add_argument("--gamma", type=float, default=0.999)
     parser.add_argument("--gae-lambda", type=float, default=0.995)
-    parser.add_argument("--target-kl", type=float, default=0.05)
+    parser.add_argument("--target-kl", type=float, default=0.01)
     parser.add_argument("--initial-speed-action", type=float, default=0.2)
     parser.add_argument("--bc-steps", type=int, default=100_000)
     parser.add_argument("--bc-val-steps", type=int, default=15_000)
@@ -629,39 +1046,93 @@ def main():
     parser.add_argument("--bc-chunk-size", type=int, default=2_048)
     parser.add_argument("--bc-epochs", type=int, default=20)
     parser.add_argument("--bc-learning-rate", type=float, default=3e-4)
+    parser.add_argument("--bc-speed-weight", type=float, default=1.0)
+    parser.add_argument("--bc-yaw-weight", type=float, default=2.0)
+    parser.add_argument("--bc-pitch-weight", type=float, default=4.0)
+    parser.add_argument("--bc-near-goal-weight", type=float, default=2.5)
+    parser.add_argument("--bc-near-goal-distance", type=float, default=100.0)
     parser.add_argument("--bc-eval-interval", type=int, default=5)
-    parser.add_argument("--bc-eval-episodes", type=int, default=20)
+    parser.add_argument("--bc-eval-episodes", type=int, default=40)
     parser.add_argument("--bc-patience", type=int, default=2)
     parser.add_argument("--bc-min-success-rate", type=float, default=0.60)
-    parser.add_argument("--dagger-rounds", type=int, default=8)
+    parser.add_argument("--dagger-rounds", type=int, default=10)
+    parser.add_argument(
+        "--dagger-round-patience",
+        type=int,
+        default=2,
+        help="stop DAgger after this many rounds without a better model; "
+             "0 disables this early stop",
+    )
     parser.add_argument("--dagger-steps", type=int, default=30_000)
+    parser.add_argument(
+        "--dagger-max-data-steps",
+        type=int,
+        default=60_000,
+        help="keep at most this many recent correction steps; 0 keeps all",
+    )
     parser.add_argument("--dagger-workers", type=int, default=4)
+    parser.add_argument(
+        "--dagger-gpu",
+        action=argparse.BooleanOptionalAction,
+        default=True,
+        help="batch DAgger student inference on the training device",
+    )
+    parser.add_argument(
+        "--dagger-envs",
+        type=int,
+        default=None,
+        help="parallel environments for batched inference (default: --dagger-workers)",
+    )
     parser.add_argument("--dagger-epochs", type=int, default=5)
     parser.add_argument("--dagger-learning-rate", type=float, default=1e-4)
-    parser.add_argument("--dagger-eval-interval", type=int, default=5)
+    parser.add_argument("--dagger-eval-interval", type=int, default=2)
     parser.add_argument("--dagger-patience", type=int, default=2)
     parser.add_argument("--dagger-deterministic",
                         action=argparse.BooleanOptionalAction, default=True)
     parser.add_argument("--bc-only", action="store_true",
                         help="collect/train/evaluate BC, then exit without PPO")
     parser.add_argument("--allow-low-bc", action="store_true")
-    parser.add_argument("--eval-freq", type=int, default=10_000)
-    parser.add_argument("--eval-episodes", type=int, default=20)
+    parser.add_argument("--eval-freq", type=int, default=25_000)
+    parser.add_argument("--eval-episodes", type=int, default=200)
+    parser.add_argument(
+        "--ppo-require-fewer-collisions", action="store_true",
+        help="on matched evaluations, require fewer collisions and at least the starting success rate",
+    )
+    parser.add_argument(
+        "--ppo-early-stop-start-step",
+        type=int,
+        default=500_000,
+    )
+    parser.add_argument(
+        "--ppo-early-stop-patience",
+        type=int,
+        default=10,
+        help="stop after this many evaluations without higher success; "
+             "0 disables PPO early stopping",
+    )
     parser.add_argument("--eval-speeds-knots", type=float, nargs="+",
                         default=[50.0])
-    parser.add_argument("--speed-curriculum", action=argparse.BooleanOptionalAction,
-                        default=False)
-    parser.add_argument("--seed", type=int, default=0)
+    parser.add_argument("--seed", type=int, default=2)
+    parser.add_argument(
+        "--eval-seed", type=int, default=1_000_000_000,
+        help="first development terrain seed shared by BC, DAgger and PPO evaluations",
+    )
     parser.add_argument("--output", type=Path,
                         default=Path("output_model/kinematic_ppo"))
     parser.add_argument("--overwrite", action="store_true")
     args = parser.parse_args()
+    if args.dagger_envs is None:
+        args.dagger_envs = args.dagger_workers
+    if args.dagger_envs <= 0:
+        parser.error("dagger-envs must be positive")
+    if args.eval_seed < 0:
+        parser.error("eval-seed must be nonnegative")
     if args.n_steps is None:
-        args.n_steps = max(1, 4096 // args.num_envs)
+        args.n_steps = max(1, 8192 // args.num_envs)
     if args.batch_size is None:
         rollout_steps = args.num_envs * args.n_steps
         args.batch_size = next(
-            size for size in (1024, 512, 256, 128, 64, 32, 16, 8, 4, 2, 1)
+            size for size in (2048, 1024, 512, 256, 128, 64, 32, 16, 8, 4, 2, 1)
             if rollout_steps % size == 0
         )
     if min(args.timesteps, args.episode_steps, args.n_steps,
@@ -673,14 +1144,6 @@ def main():
         parser.error("batch-size must divide num-envs * n-steps")
     if args.bc_steps < 0:
         parser.error("bc-steps must be nonnegative")
-    min_obstacles = 20 if args.min_obstacles is None else args.min_obstacles
-    max_obstacles = 32 if args.max_obstacles is None else args.max_obstacles
-    radius_min = 4.0 if args.obstacle_radius_min is None else args.obstacle_radius_min
-    radius_max = 22.0 if args.obstacle_radius_max is None else args.obstacle_radius_max
-    if min_obstacles < 0 or max_obstacles < min_obstacles:
-        parser.error("invalid obstacle count range")
-    if radius_min <= 0.0 or radius_max < radius_min:
-        parser.error("invalid obstacle radius range")
     if args.terrain_resolution <= 0.0:
         parser.error("terrain-resolution must be positive")
     if (args.min_terrain_peaks < 0
@@ -701,41 +1164,39 @@ def main():
         parser.error("depth-hold-weight must be nonnegative")
     if args.depth_hold_scale <= 0.0:
         parser.error("depth-hold-scale must be positive")
-    if args.obstacle_speed_min_knots < 0.0 or (
-            args.obstacle_speed_max_knots < args.obstacle_speed_min_knots):
-        parser.error("invalid obstacle speed range")
-    if args.obstacle_speed_max_knots * KNOT_MPS > 50.0 * KNOT_MPS:
-        parser.error("obstacle-speed-max-knots must not exceed 50 knots")
-    if args.obstacle_turn_rate_rad_s < 0.0:
-        parser.error("obstacle-turn-rate-rad-s must be nonnegative")
-    if args.dijkstra_replan_steps < 0:
-        parser.error("dijkstra-replan-steps must be nonnegative")
     if args.sonar_history_length < 0:
         parser.error("sonar-history-length must be nonnegative")
     if args.sonar_history_stride <= 0:
         parser.error("sonar-history-stride must be positive")
     if not 0.0 < args.residual_scale <= 1.0:
         parser.error("residual-scale must be in (0, 1]")
+    if args.bc_anchor_weight < 0.0 or args.bc_anchor_final_weight < 0.0:
+        parser.error("bc anchor weights must be nonnegative")
+    if args.bc_anchor_decay_steps < 0:
+        parser.error("bc-anchor-decay-steps must be nonnegative")
     if args.critic_warmup_steps < 0:
         parser.error("critic-warmup-steps must be nonnegative")
+    if args.critic_warmup_max_steps < 0:
+        parser.error("critic-warmup-max-steps must be nonnegative")
+    if not 0.0 <= args.critic_warmup_ev <= 1.0:
+        parser.error("critic-warmup-ev must be between 0 and 1")
+    if args.critic_learning_rate <= 0.0:
+        parser.error("critic-learning-rate must be positive")
     if args.resume_model is not None and not args.resume_model.is_file():
         parser.error(f"resume model does not exist: {args.resume_model}")
-    if args.resume_model is not None and args.sonar_history_length > 0:
-        parser.error(
-            "LSTM sonar history changes the observation space; "
-            "resume is incompatible. Retrain BC with "
-            "--sonar-history-length 8 or set it to 0."
-        )
-    if args.resume_model is not None and args.residual_policy:
-        parser.error(
-            "resume model predates the residual action head; "
-            "retrain BC or use --no-residual-policy."
-        )
     if args.resume_model is not None and args.bc_only:
         parser.error("--bc-only cannot be combined with --resume-model")
     if args.resume_model is not None:
         args.bc_steps = 0
         args.dagger_rounds = 0
+    if args.ppo_require_fewer_collisions and (
+        args.bc_only or (args.resume_model is None and not args.bc_steps)
+    ):
+        parser.error("collision comparison requires a starting BC policy and PPO evaluation")
+    if args.ppo_early_stop_start_step < 0:
+        parser.error("ppo-early-stop-start-step must be nonnegative")
+    if args.ppo_early_stop_patience < 0:
+        parser.error("ppo-early-stop-patience must be nonnegative")
     if args.bc_steps > 0 and min(
         args.bc_val_steps, args.bc_workers, args.bc_eval_interval,
         args.bc_eval_episodes, args.bc_patience,
@@ -743,14 +1204,40 @@ def main():
         parser.error("BC validation and collection parameters must be positive")
     if not 0.0 <= args.bc_min_success_rate <= 1.0:
         parser.error("bc-min-success-rate must be between 0 and 1")
+    if min(
+        args.bc_speed_weight,
+        args.bc_yaw_weight,
+        args.bc_pitch_weight,
+    ) < 0.0:
+        parser.error("BC action weights must be nonnegative")
+    if args.bc_near_goal_weight < 0.0:
+        parser.error("bc-near-goal-weight must be nonnegative")
+    if args.bc_near_goal_distance <= 0.0:
+        parser.error("bc-near-goal-distance must be positive")
     if not 0.0 < args.target_speed_knots <= 50.0:
         parser.error("target-speed-knots must be in (0, 50]")
+    if min(
+        args.max_yaw_rate,
+        args.max_yaw_accel,
+        args.max_lat_accel,
+        args.min_turn_radius,
+        args.uuv_length,
+        args.uuv_diameter,
+        args.goal_radius,
+    ) <= 0.0:
+        parser.error(
+            "motion limits and UUV dimensions must be positive"
+        )
     if args.dijkstra_potential_scale <= 0.0:
         parser.error("dijkstra-potential-scale must be positive")
     if args.distance_potential_scale <= 0.0:
         parser.error("distance-potential-scale must be positive")
     if args.dagger_rounds < 0:
         parser.error("dagger-rounds must be nonnegative")
+    if args.dagger_round_patience < 0:
+        parser.error("dagger-round-patience must be nonnegative")
+    if args.dagger_max_data_steps < 0:
+        parser.error("dagger-max-data-steps must be nonnegative")
     if args.dagger_rounds > 0 and min(
         args.dagger_steps, args.dagger_workers, args.dagger_epochs,
         args.dagger_eval_interval, args.dagger_patience,
@@ -781,7 +1268,6 @@ def main():
     logger = configure(str(csv_dir), ["stdout", "csv"])
     full_speed_range = knots((args.target_speed_knots, args.target_speed_knots))
     env_kwargs = {
-        "scene_type": args.scene_type,
         "terrain_resolution": args.terrain_resolution,
         "terrain_peak_count_range": (
             args.min_terrain_peaks, args.max_terrain_peaks
@@ -793,35 +1279,49 @@ def main():
         "terrain_safety_margin": args.terrain_safety_margin,
         "terrain_goal_clearance": args.terrain_goal_clearance,
         "terrain_cruise_height": args.terrain_cruise_height,
-        "include_depth_error_observation": args.scene_type == "terrain",
         "depth_hold_weight": args.depth_hold_weight,
         "depth_hold_scale": args.depth_hold_scale,
-        "obstacle_count_range": (min_obstacles, max_obstacles),
-        "obstacle_radius_range": (radius_min, radius_max),
-        "obstacle_distribution": args.obstacle_distribution,
-        "obstacle_motion": args.obstacle_motion,
-        "obstacle_speed_range": (
-            args.obstacle_speed_min_knots * KNOT_MPS,
-            args.obstacle_speed_max_knots * KNOT_MPS,
-        ),
-        "obstacle_turn_rate_rad_s": args.obstacle_turn_rate_rad_s,
-        "dijkstra_replan_steps": 0,
+        "max_yaw_rate": args.max_yaw_rate,
+        "max_yaw_accel": args.max_yaw_accel,
+        "max_lat_accel": args.max_lat_accel,
+        "min_turn_radius": args.min_turn_radius,
+        "uuv_length": args.uuv_length,
+        "uuv_diameter": args.uuv_diameter,
+        "goal_radius": args.goal_radius,
         "sonar_history_length": args.sonar_history_length,
         "sonar_history_stride": args.sonar_history_stride,
         "sensor_backend": args.sensor_backend,
         "sensor_device": args.sensor_device,
+        "use_dijkstra": args.reward_mode == "dijkstra",
+        "build_teacher_path": False,
+        "reward_mode": args.reward_mode,
         "dijkstra_potential_scale": args.dijkstra_potential_scale,
-        "use_dijkstra": False,
-        "include_path_observation": False,
-        "reward_mode": "euclidean",
         "distance_potential_scale": args.distance_potential_scale,
         "reward_gamma": args.gamma,
+        "terminal_timeout": args.terminal_timeout,
     }
+    gpu_evaluator = None
+    if args.batched_gpu_env and args.sensor_backend == "gpu":
+        def gpu_evaluator(model):
+            return _evaluate_gpu(
+                model,
+                args.eval_episodes,
+                args.eval_seed,
+                args.eval_speeds_knots,
+                args.episode_steps,
+                env_kwargs,
+                device,
+            )
     bc_env_kwargs = {
         **env_kwargs,
-        "obstacle_motion": "static",
-        "dijkstra_replan_steps": 0,
         "use_dijkstra": True,
+        "build_teacher_path": True,
+        "reward_mode": "euclidean",
+    }
+    bc_eval_kwargs = {
+        **env_kwargs,
+        "use_dijkstra": False,
+        "build_teacher_path": False,
         "reward_mode": "euclidean",
     }
     probe = _environment(
@@ -834,41 +1334,50 @@ def main():
         probe.close()
     run_path = args.output / "run.json"
     run_path.write_text(json.dumps(run, indent=2) + "\n", encoding="utf-8")
-    initial_speed_range = (
-        knots((5.0, min(20.0, args.target_speed_knots)))
-        if args.speed_curriculum else full_speed_range
-    )
     train_env_fns = [
         lambda index=index: _monitored_environment(
-            initial_speed_range,
+            full_speed_range,
             args.episode_steps,
             str(monitor_dir / f"monitor_{index}"),
             env_kwargs,
         )
         for index in range(args.num_envs)
     ]
-    train_raw = (
-        SubprocVecEnv(
-            train_env_fns,
-            start_method="spawn" if args.sensor_backend == "gpu" else None,
+    if args.batched_gpu_env:
+        if args.sensor_backend != "gpu":
+            parser.error("batched-gpu-env requires --sensor-backend gpu")
+        train_raw = GpuTerrainVectorEnv(
+            args.num_envs,
+            args.episode_steps,
+            full_speed_range,
+            tensor_device=args.sensor_device,
+            seed=args.seed,
+            env_kwargs=env_kwargs,
+            prefetch_workers=args.prefetch_workers,
         )
-        if args.num_envs > 1
-        else DummyVecEnv(train_env_fns)
-    )
+    else:
+        train_raw = (
+            SubprocVecEnv(
+                train_env_fns,
+                start_method="spawn" if args.sensor_backend == "gpu" else None,
+            )
+            if args.num_envs > 1
+            else DummyVecEnv(train_env_fns)
+        )
     env = VecNormalize(train_raw, training=True, norm_obs=False,
                        norm_reward=True, gamma=args.gamma, clip_reward=10.0)
     eval_raw = DummyVecEnv([lambda: _environment(
         full_speed_range, max_steps=args.episode_steps, **env_kwargs
     )])
     bc_eval_raw = DummyVecEnv([lambda: _environment(
-        full_speed_range, max_steps=args.episode_steps, **bc_env_kwargs
+        full_speed_range, max_steps=args.episode_steps, **bc_eval_kwargs
     )])
     base_env = env.get_attr("unwrapped")[0]
     run = _run_metadata(args, base_env, full_speed_range, device)
     run_path.write_text(json.dumps(run, indent=2) + "\n", encoding="utf-8")
     configure_torch(device)
     try:
-        model = PPO(
+        model = ResidualPPO(
             BoundedActorCriticPolicy, env,
             seed=args.seed, device=str(device), verbose=1,
             learning_rate=args.learning_rate,
@@ -876,6 +1385,9 @@ def main():
             n_epochs=args.n_epochs, gae_lambda=args.gae_lambda,
             gamma=args.gamma, ent_coef=args.ent_coef, vf_coef=1.0,
             max_grad_norm=0.5, target_kl=args.target_kl,
+            bc_anchor_weight=args.bc_anchor_weight,
+            bc_anchor_final_weight=args.bc_anchor_final_weight,
+            bc_anchor_decay_steps=args.bc_anchor_decay_steps,
             policy_kwargs={
                 "net_arch": [256, 256],
                 "features_extractor_class": SonarCNNFeaturesExtractor,
@@ -884,15 +1396,46 @@ def main():
                 "residual_scale": (
                     args.residual_scale if args.residual_policy else None
                 ),
+                "residual_mlp": bool(args.residual_policy),
+                "detach_value_features": True,
             },
         )
         if args.resume_model is not None:
-            model = PPO.load(
+            source_model = load_ppo(
                 str(args.resume_model),
-                env=env,
-                device=str(device),
+                device="cpu",
             )
+            if source_model.observation_space != env.observation_space:
+                raise ValueError(
+                    "resume model observation space differs from terrain "
+                    "environment; use a seabed-v4 checkpoint"
+                )
+            if source_model.action_space != env.action_space:
+                raise ValueError(
+                    "resume model action space differs from the environment"
+                )
+            copied, skipped = _copy_compatible_policy_state(
+                source_model,
+                model,
+            )
+            print(
+                f"Loaded BC backbone from {args.resume_model}: "
+                f"{len(copied)} tensors copied, "
+                f"{len(skipped)} new/incompatible tensors initialized",
+                flush=True,
+            )
+            del source_model
+            _configure_resumed_ppo(model, args)
+            if (
+                args.residual_policy
+                and model.policy.residual_action_net is None
+            ):
+                raise ValueError(
+                    "resume checkpoint has no residual action head"
+                )
         model.set_logger(logger)
+        model.bc_anchor_weight = float(args.bc_anchor_weight)
+        model.bc_anchor_final_weight = float(args.bc_anchor_final_weight)
         if args.resume_model is None:
             _initialize_action_bias(model, args.initial_speed_action)
 
@@ -909,16 +1452,17 @@ def main():
         dagger_data = None
 
         if args.resume_model is not None:
-            model.learning_rate = args.bc_finetune_learning_rate
+            model.learning_rate = args.learning_rate
             model._setup_lr_schedule()
-            for group in model.policy.optimizer.param_groups:
-                group["lr"] = args.bc_finetune_learning_rate
             if args.resume_log_std is not None:
                 with torch.no_grad():
                     model.policy.log_std.data.fill_(args.resume_log_std)
-            bc_eval = _evaluate(
-                model, eval_raw, args.bc_eval_episodes, args.seed,
-                args.eval_speeds_knots,
+            bc_eval = (
+                gpu_evaluator(model) if gpu_evaluator is not None
+                else _evaluate(
+                    model, eval_raw, args.eval_episodes, args.eval_seed,
+                    args.eval_speeds_knots,
+                )
             )
             bc_eval["timestep"] = 0
             model.save(str(
@@ -969,14 +1513,19 @@ def main():
                 args.bc_epochs, args.bc_learning_rate, args.seed,
                 bc_eval_raw, args.eval_speeds_knots, args.bc_eval_episodes,
                 args.bc_eval_interval, args.bc_patience,
+                eval_seed=args.eval_seed,
+                action_weights=(
+                    args.bc_speed_weight,
+                    args.bc_yaw_weight,
+                    args.bc_pitch_weight,
+                ),
+                near_goal_distance=args.bc_near_goal_distance,
+                near_goal_weight=args.bc_near_goal_weight,
             )
             bc_steps_actual = bc_info["steps"]
             bc_loss = bc_info["validation_action_mse"]
             model.save(str((args.output / "bc_initial_model").with_suffix("")))
-            initial_eval = _evaluate(
-                model, bc_eval_raw, args.bc_eval_episodes, args.seed,
-                args.eval_speeds_knots,
-            )
+            initial_eval = bc_info.pop("selected_evaluation")
             initial_eval["timestep"] = 0
             best_bc_key = _selection_key(initial_eval)
             best_bc_state = _copy_policy_state(model)
@@ -990,32 +1539,56 @@ def main():
             )
 
             dagger_stats = []
-            dagger_train_data = None
+            dagger_datasets = []
+            rounds_without_improvement = 0
             if args.dagger_rounds > 0:
                 for dagger_round in range(1, args.dagger_rounds + 1):
+                    if dagger_round > 1:
+                        model.policy.load_state_dict(best_bc_state)
                     student_path = (
                         (args.output / f"dagger_round_{dagger_round}_student.zip")
                         .resolve()
                     )
                     model.save(str(student_path.with_suffix("")))
-                    dagger_data = collect_dagger_dataset(
-                        student_path,
-                        args.dagger_steps,
-                        seed_start=(
-                            300_000_000
-                            + args.seed * 1_000_000
-                            + dagger_round * 10_000_000
-                        ),
-                        speeds_knots=args.eval_speeds_knots,
-                        episode_steps=args.episode_steps,
-                        workers=args.dagger_workers,
-                        env_kwargs=bc_env_kwargs,
-                        deterministic=args.dagger_deterministic,
+                    dagger_seed = (
+                        300_000_000
+                        + args.seed * 1_000_000
+                        + dagger_round * 10_000_000
                     )
-                    dagger_train_data = (
-                        dagger_data if dagger_train_data is None
-                        else _merge_datasets(dagger_train_data, dagger_data)
-                    )
+                    batched_inference = args.dagger_gpu and device.type == "cuda"
+                    if batched_inference:
+                        dagger_data = collect_dagger_dataset_batched(
+                            model,
+                            args.dagger_steps,
+                            seed_start=dagger_seed,
+                            speeds_knots=args.eval_speeds_knots,
+                            episode_steps=args.episode_steps,
+                            envs=args.dagger_envs,
+                            env_kwargs=bc_env_kwargs,
+                            deterministic=args.dagger_deterministic,
+                        )
+                    else:
+                        dagger_data = collect_dagger_dataset(
+                            student_path,
+                            args.dagger_steps,
+                            seed_start=dagger_seed,
+                            speeds_knots=args.eval_speeds_knots,
+                            episode_steps=args.episode_steps,
+                            workers=args.dagger_workers,
+                            env_kwargs=bc_env_kwargs,
+                            deterministic=args.dagger_deterministic,
+                        )
+                    dagger_datasets.append(dagger_data)
+                    if args.dagger_max_data_steps > 0:
+                        while (
+                            len(dagger_datasets) > 1
+                            and sum(
+                                dataset["steps"]
+                                for dataset in dagger_datasets
+                            ) > args.dagger_max_data_steps
+                        ):
+                            dagger_datasets.pop(0)
+                    dagger_train_data = _merge_datasets(*dagger_datasets)
                     combined_data = _merge_datasets(
                         train_data, dagger_train_data
                     )
@@ -1025,11 +1598,16 @@ def main():
                         args.seed + dagger_round, bc_eval_raw,
                         args.eval_speeds_knots, args.bc_eval_episodes,
                         args.dagger_eval_interval, args.dagger_patience,
+                        eval_seed=args.eval_seed,
+                        action_weights=(
+                            args.bc_speed_weight,
+                            args.bc_yaw_weight,
+                            args.bc_pitch_weight,
+                        ),
+                        near_goal_distance=args.bc_near_goal_distance,
+                        near_goal_weight=args.bc_near_goal_weight,
                     )
-                    round_eval = _evaluate(
-                        model, bc_eval_raw, args.bc_eval_episodes,
-                        args.seed, args.eval_speeds_knots,
-                    )
+                    round_eval = round_info.pop("selected_evaluation")
                     round_eval["timestep"] = 0
                     round_info["evaluation"] = {
                         key: value for key, value in round_eval.items()
@@ -1037,10 +1615,18 @@ def main():
                     }
                     dagger_stats.append({
                         "round": dagger_round,
+                        "seed_start": dagger_seed,
+                        "seed_stop_exclusive": dagger_seed + dagger_data["attempts"],
+                        "student_inference": (
+                            "batched" if batched_inference else "single_episode"
+                        ),
+                        "student_device": str(model.device) if batched_inference else "cpu",
                         "collected": {
                             key: value for key, value in dagger_data.items()
                             if key not in {"observations", "actions"}
                         },
+                        "correction_buffer_steps":
+                            dagger_train_data["steps"],
                         "training": round_info,
                     })
                     model.save(str(
@@ -1059,11 +1645,34 @@ def main():
                         best_bc_eval = round_eval
                         best_bc_info = round_info
                         best_bc_epoch = f"dagger_{dagger_round}"
+                        rounds_without_improvement = 0
+                    else:
+                        rounds_without_improvement += 1
                     bc_data_stats["dagger"] = dagger_stats
+                    stop_rounds_early = (
+                        args.dagger_round_patience > 0
+                        and rounds_without_improvement
+                        >= args.dagger_round_patience
+                    )
+                    if stop_rounds_early:
+                        bc_data_stats["dagger_round_stop"] = {
+                            "round": dagger_round,
+                            "rounds_without_improvement":
+                                rounds_without_improvement,
+                            "selected_round": best_bc_epoch,
+                        }
                     (args.output / "bc_data_stats.json").write_text(
                         json.dumps(bc_data_stats, indent=2) + "\n",
                         encoding="utf-8",
                     )
+                    if stop_rounds_early:
+                        print(
+                            "DAgger round-level early stopping after "
+                            f"{rounds_without_improvement} rounds without "
+                            "a better checkpoint",
+                            flush=True,
+                        )
+                        break
 
             model.policy.load_state_dict(best_bc_state)
             model.save(str((args.output / "bc_model").with_suffix("")))
@@ -1079,89 +1688,22 @@ def main():
             )
             if args.bc_only:
                 shutil.copyfile(args.output / "bc_model.zip", model_path)
-                bc_run = {
+                run.update({
                     "algorithm": "BC",
                     "policy_mode": "bc_only",
-                    "policy_action_distribution": ACTION_DISTRIBUTION,
-                    "observation_type": _observation_type(
-                        args.sonar_history_length, False,
-                        base_env.scene_type, True,
-                    ),
-                    "scene_type": base_env.scene_type,
-                    "bc_scene_motion": "static",
-                    "ppo_scene_motion": None,
-                    "ppo_uses_dijkstra": False,
-                    "include_path_observation": False,
-                    "ppo_reward_mode": "euclidean",
-                    "sonar_history_length": args.sonar_history_length,
-                    "sonar_history_stride": args.sonar_history_stride,
-                    "timesteps_after_run": 0,
+                    "training_status": "completed",
+                    "ppo_uses_dijkstra": bc_eval_kwargs["use_dijkstra"],
+                    "ppo_reward_mode": bc_eval_kwargs["reward_mode"],
+                    "eval_episodes_per_speed": args.bc_eval_episodes,
                     "selected_checkpoint": "bc_model.zip",
+                    "selected_bc_round": best_bc_epoch,
                     "bc_steps": bc_steps_actual,
                     "bc_final_action_mse": bc_loss,
                     "bc_eval": bc_eval,
                     "bc_info": bc_info,
                     "bc_data_stats": bc_data_stats,
-                    "episode_steps": args.episode_steps,
-                    "dt": base_env.dt,
-                    "speed_min_mps": base_env.speed_min,
-                    "speed_max_mps": base_env.speed_max,
-                    "cruise_speed_range_mps": list(full_speed_range),
-                    "max_accel_mps2": base_env.max_accel,
-                    "max_decel_mps2": base_env.max_decel,
-                    "max_yaw_rate_rad_s": base_env.max_yaw_rate,
-                    "max_yaw_accel_rad_s2": base_env.max_yaw_accel,
-                    "max_lat_accel_mps2": base_env.max_lat_accel,
-                    "min_turn_radius_m": base_env.min_turn_radius,
-                    "max_pitch_rate_rad_s": base_env.max_pitch_rate,
-                    "max_pitch_rad": base_env.max_pitch,
-                    "goal_radius_m": base_env.goal_radius,
-                    "obstacle_count_range": (
-                        [base_env.obstacle_count_min,
-                         base_env.obstacle_count_max]
-                        if base_env.scene_type == "spheres" else None
-                    ),
-                    "obstacle_radius_range_m": (
-                        [base_env.obstacle_radius_min,
-                         base_env.obstacle_radius_max]
-                        if base_env.scene_type == "spheres" else None
-                    ),
-                    "obstacle_distribution": base_env.obstacle_distribution,
-                    "terrain_resolution_m": base_env.terrain_resolution,
-                    "terrain_peak_count_range": [
-                        base_env.terrain_peak_count_min,
-                        base_env.terrain_peak_count_max,
-                    ],
-                    "terrain_base_height_range_m":
-                        list(base_env.terrain_base_height_range),
-                    "terrain_max_height_m": base_env.terrain_max_height,
-                    "terrain_cruise_height_m":
-                        base_env.terrain_cruise_height,
-                    "include_depth_error_observation": True,
-                    "depth_hold_weight": base_env.depth_hold_weight,
-                    "depth_hold_scale_m": base_env.depth_hold_scale,
-                    "sensor_backend": base_env.sensor_backend,
-                    "sensor_device": base_env.sensor_device,
-                    "goal_distance_range_m": list(base_env.goal_distance_range),
-                    "planning_bounds_m": [base_env.planning_bounds[0].tolist(),
-                                          base_env.planning_bounds[1].tolist()],
-                    "dijkstra_resolution_m": base_env.dijkstra_resolution,
-                    "dijkstra_potential_scale":
-                        base_env.dijkstra_potential_scale,
-                    "distance_potential_scale":
-                        args.distance_potential_scale,
-                    "reward_gamma": base_env.reward_gamma,
-                    "gamma": args.gamma,
-                    "path_refresh_steps": base_env.path_refresh_steps,
-                    "target_speed_knots": args.target_speed_knots,
-                    "dagger_rounds": args.dagger_rounds,
-                    "eval_speeds_knots": args.eval_speeds_knots,
-                    "device": str(device),
-                    "csv_dir": "csv",
-                }
-                (args.output / "run.json").write_text(
-                    json.dumps(bc_run, indent=2) + "\n", encoding="utf-8"
-                )
+                })
+                run_path.write_text(json.dumps(run, indent=2) + "\n", encoding="utf-8")
                 print(f"Saved BC-only model {model_path}")
                 return
             if (bc_eval["success_rate"] < args.bc_min_success_rate
@@ -1187,9 +1729,12 @@ def main():
                     flush=True,
                 )
                 return
-            ppo_initial_eval = _evaluate(
-                model, eval_raw, args.eval_episodes, args.seed,
-                args.eval_speeds_knots,
+            ppo_initial_eval = (
+                gpu_evaluator(model) if gpu_evaluator is not None
+                else _evaluate(
+                    model, eval_raw, args.eval_episodes, args.eval_seed,
+                    args.eval_speeds_knots,
+                )
             )
             ppo_initial_eval["timestep"] = 0
             model.save(str(best_model_path.with_suffix("")))
@@ -1210,27 +1755,45 @@ def main():
             gc.collect()
             if device.type == "cuda":
                 torch.cuda.empty_cache()
-            model.learning_rate = args.bc_finetune_learning_rate
+            model.learning_rate = args.learning_rate
             model._setup_lr_schedule()
-            for group in model.policy.optimizer.param_groups:
-                group["lr"] = args.bc_finetune_learning_rate
 
+        if args.resume_model is not None or args.bc_steps > 0:
+            model.policy.set_bc_reference()
+        _configure_parameter_groups(
+            model, args.learning_rate, args.critic_learning_rate
+        )
         if args.residual_policy:
             model.policy.prepare_residual_ppo()
             if args.critic_warmup_steps == 0:
                 model.policy.enable_residual_updates()
+            warmup_method = "enable_residual_updates"
+        else:
+            if args.critic_warmup_steps > 0:
+                model.policy.prepare_full_ppo_warmup()
+            warmup_method = "enable_full_updates"
 
         callbacks = []
-        if args.speed_curriculum:
-            callbacks.append(SpeedCurriculumCallback(args.timesteps))
-        if args.residual_policy and args.critic_warmup_steps > 0:
-            callbacks.append(ResidualWarmupCallback(
-                args.critic_warmup_steps
+        if args.critic_warmup_steps > 0:
+            callbacks.append(CriticWarmupCallback(
+                args.critic_warmup_steps,
+                warmup_method,
+                explained_variance=args.critic_warmup_ev,
+                max_steps=args.critic_warmup_max_steps,
             ))
-        callbacks.append(BestEvalCallback(
+        best_callback = BestEvalCallback(
             eval_raw, args.eval_freq, args.eval_episodes,
-            args.eval_speeds_knots, best_model_path, best_info_path, args.seed,
-        ))
+            args.eval_speeds_knots, best_model_path, best_info_path, args.eval_seed,
+            early_stop_start_step=args.ppo_early_stop_start_step,
+            early_stop_patience=args.ppo_early_stop_patience,
+            collision_baseline=ppo_initial_eval if args.ppo_require_fewer_collisions else None,
+            evaluator=gpu_evaluator,
+        )
+        best_callback.history_path.write_text(
+            json.dumps(ppo_initial_eval) + "\n" if ppo_initial_eval is not None else "",
+            encoding="utf-8",
+        )
+        callbacks.append(best_callback)
         model.learn(
             total_timesteps=args.timesteps,
             callback=CallbackList(callbacks),
@@ -1252,6 +1815,9 @@ def main():
         run.update({
             "training_status": "completed",
             "timesteps_after_run": model.num_timesteps,
+            "ppo_stopped_early": best_callback.stopped_early,
+            f"ppo_evaluations_without_{best_callback.progress_metric}_improvement":
+                best_callback.evaluations_without_improvement,
             "selected_checkpoint": selected,
             "best_eval": best,
             "bc_steps": bc_steps_actual,

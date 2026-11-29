@@ -21,20 +21,23 @@ def compact_student_observation(observation):
     }
 
 
+def _is_transient_scene_error(error):
+    return isinstance(error, RuntimeError) and str(error) in {
+        "failed to generate a valid seabed scene",
+        "failed to generate a reachable seabed scene",
+    }
+
+
 def collect_teacher_episode(job):
     """Collect one complete episode, returning None unless the teacher succeeds."""
-    if len(job) == 4:
-        speed_knots, seed, episode_steps, env_kwargs = job
-    else:
-        speed_knots, seed, episode_steps = job
-        env_kwargs = None
+    speed_knots, seed, episode_steps, env_kwargs = job
     env = KinematicUUVEnv(max_steps=episode_steps, **(env_kwargs or {}))
     env.cruise_speed_override = float(speed_knots) * KNOT_MPS
-    observation, _ = env.reset(seed=int(seed))
     observations = []
     actions = []
     info = {}
     try:
+        observation, _ = env.reset(seed=int(seed))
         while True:
             action = teacher_action(
                 observation,
@@ -45,6 +48,10 @@ def collect_teacher_episode(job):
             observation, _, terminated, truncated, info = env.step(action)
             if terminated or truncated:
                 break
+    except RuntimeError as error:
+        if _is_transient_scene_error(error):
+            return None
+        raise
     finally:
         env.close()
     if not info.get("reached", False):

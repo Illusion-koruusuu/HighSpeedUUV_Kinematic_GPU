@@ -1,4 +1,6 @@
 """CNN feature extractor and bounded Gaussian PPO policy."""
+import copy
+
 import torch
 from torch import nn
 from stable_baselines3.common.distributions import SquashedDiagGaussianDistribution
@@ -37,10 +39,7 @@ class SonarCNNFeaturesExtractor(BaseFeaturesExtractor):
                 batch_first=True,
             )
             sonar_features = 128
-        self.state_keys = tuple(
-            key for key in ("target", "path", "motion")
-            if key in observation_space.spaces
-        )
+        self.state_keys = ("target", "motion")
         state_dim = sum(observation_space.spaces[key].shape[0]
                         for key in self.state_keys)
         self.state_mlp = nn.Sequential(
@@ -77,10 +76,22 @@ class SonarCNNFeaturesExtractor(BaseFeaturesExtractor):
 class BoundedActorCriticPolicy(ActorCriticPolicy):
     """PPO policy whose Gaussian is squashed into the normalized action box."""
 
-    def __init__(self, *args, residual_scale=None, **kwargs):
+    def __init__(
+        self,
+        *args,
+        residual_scale=None,
+        residual_mlp=False,
+        detach_value_features=True,
+        **kwargs,
+    ):
         self.residual_scale = (
             None if residual_scale is None else float(residual_scale)
         )
+        self.residual_mlp = bool(residual_mlp)
+        self.detach_value_features = bool(detach_value_features)
+        # Kept out of the module tree so the frozen reference never enters the
+        # optimizer or the saved state dict.
+        self.__dict__["_bc_reference"] = None
         super().__init__(*args, **kwargs)
 
     def _build(self, lr_schedule):
@@ -90,12 +101,23 @@ class BoundedActorCriticPolicy(ActorCriticPolicy):
         super()._build(lr_schedule)
         self.residual_action_net = None
         if self.residual_scale is not None:
-            self.residual_action_net = nn.Linear(
-                self.mlp_extractor.latent_dim_pi,
-                get_action_dim(self.action_space),
-            )
-            nn.init.zeros_(self.residual_action_net.weight)
-            nn.init.zeros_(self.residual_action_net.bias)
+            action_dim = get_action_dim(self.action_space)
+            latent_dim = self.mlp_extractor.latent_dim_pi
+            if self.residual_mlp:
+                self.residual_action_net = nn.Sequential(
+                    nn.Linear(latent_dim, 128),
+                    nn.Tanh(),
+                    nn.Linear(128, action_dim),
+                )
+                output_layer = self.residual_action_net[-1]
+            else:
+                self.residual_action_net = nn.Linear(
+                    latent_dim,
+                    action_dim,
+                )
+                output_layer = self.residual_action_net
+            nn.init.zeros_(output_layer.weight)
+            nn.init.zeros_(output_layer.bias)
             self.optimizer.add_param_group({
                 "params": self.residual_action_net.parameters(),
                 "lr": self.optimizer.param_groups[0]["lr"],
@@ -113,23 +135,94 @@ class BoundedActorCriticPolicy(ActorCriticPolicy):
             mean_actions, self.log_std
         )
 
+    def evaluate_actions(self, observations, actions):
+        features = self.extract_features(observations)
+        latent_pi = self.mlp_extractor.policy_net(features)
+        value_features = (
+            features.detach() if self.detach_value_features else features
+        )
+        latent_vf = self.mlp_extractor.value_net(value_features)
+        base_mean = self.action_net(latent_pi)
+        final_mean = base_mean
+        if self.residual_action_net is not None:
+            final_mean = base_mean + (
+                self.residual_scale
+                * self.residual_action_net(latent_pi)
+            )
+        distribution = self.action_dist.proba_distribution(
+            final_mean,
+            self.log_std,
+        )
+        log_prob = distribution.log_prob(actions)
+        values = self.value_net(latent_vf)
+        entropy = distribution.entropy()
+        reference = self.__dict__.get("_bc_reference")
+        if reference is None:
+            target_mean = base_mean
+        else:
+            with torch.no_grad():
+                reference_features = reference.extract_features(observations)
+                reference_latent = reference.mlp_extractor.policy_net(
+                    reference_features
+                )
+                target_mean = reference.action_net(reference_latent)
+        self._last_bc_anchor_loss = torch.mean(
+            (torch.tanh(final_mean) - torch.tanh(target_mean)) ** 2
+        )
+        return values, log_prob, entropy
+
+    def set_bc_reference(self):
+        """Snapshot the current policy as a frozen anchor for PPO."""
+        reference = copy.deepcopy(self)
+        reference.set_training_mode(False)
+        reference.requires_grad_(False)
+        self.__dict__["_bc_reference"] = reference
+        return reference
+
     def set_bc_mode(self, enabled):
+        self.features_extractor.requires_grad_(enabled)
+        self.mlp_extractor.policy_net.requires_grad_(enabled)
+        self.mlp_extractor.value_net.requires_grad_(enabled)
+        self.action_net.requires_grad_(enabled)
+        self.value_net.requires_grad_(enabled)
+        self.log_std.requires_grad_(False)
         if self.residual_action_net is not None:
             self.residual_action_net.requires_grad_(False)
-        self.features_extractor.requires_grad_(True)
-        self.action_net.requires_grad_(True)
-        self.value_net.requires_grad_(True)
 
     def prepare_residual_ppo(self):
         if self.residual_action_net is None:
             return
         self.features_extractor.requires_grad_(False)
+        self.mlp_extractor.policy_net.requires_grad_(False)
         self.action_net.requires_grad_(False)
         self.log_std.requires_grad_(False)
         self.residual_action_net.requires_grad_(False)
+        self.mlp_extractor.value_net.requires_grad_(True)
         self.value_net.requires_grad_(True)
 
     def enable_residual_updates(self):
         if self.residual_action_net is not None:
             self.residual_action_net.requires_grad_(True)
             self.log_std.requires_grad_(True)
+
+    def prepare_full_ppo_warmup(self):
+        """Freeze the BC actor while the critic catches up."""
+        self.features_extractor.requires_grad_(False)
+        self.mlp_extractor.policy_net.requires_grad_(False)
+        self.action_net.requires_grad_(False)
+        self.log_std.requires_grad_(False)
+        if self.residual_action_net is not None:
+            self.residual_action_net.requires_grad_(False)
+        self.mlp_extractor.value_net.requires_grad_(True)
+        self.value_net.requires_grad_(True)
+
+    def enable_full_updates(self):
+        """Unfreeze the whole actor after critic warmup."""
+        self.features_extractor.requires_grad_(True)
+        self.mlp_extractor.policy_net.requires_grad_(True)
+        self.action_net.requires_grad_(True)
+        self.log_std.requires_grad_(True)
+        if self.residual_action_net is not None:
+            self.residual_action_net.requires_grad_(True)
+        self.mlp_extractor.value_net.requires_grad_(True)
+        self.value_net.requires_grad_(True)

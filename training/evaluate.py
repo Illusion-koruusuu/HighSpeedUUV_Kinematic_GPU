@@ -1,4 +1,4 @@
-"""Evaluate a kinematic UUV policy across low and high target speeds."""
+"""Evaluate seabed-terrain UUV policies with depth-hold metrics."""
 import argparse
 import csv
 import json
@@ -10,9 +10,12 @@ import matplotlib.pyplot as plt
 import numpy as np
 from stable_baselines3 import PPO
 
+from kinematic_uuv.checkpoint import load_ppo
 from kinematic_uuv.env import KNOT_MPS, KinematicUUVEnv
-from kinematic_uuv.policy import BoundedActorCriticPolicy, SonarCNNFeaturesExtractor
 from kinematic_uuv.runtime import configure_torch, resolve_device
+
+
+SUPPORTED_OBSERVATION = "kinematic_sonar_lstm_seabed_v4"
 
 
 def _load_config(model_path):
@@ -22,16 +25,9 @@ def _load_config(model_path):
     return json.loads(path.read_text(encoding="utf-8"))
 
 
-def _make_env(config, episode_steps, moving_obstacles=False,
-              obstacle_speed_range=(KNOT_MPS, 10.0 * KNOT_MPS),
-              obstacle_turn_rate_rad_s=0.15):
+def _environment_kwargs(config, episode_steps):
     bounds = config.get("planning_bounds_m")
-    obstacle_count_range = config.get("obstacle_count_range") or [0, 0]
-    obstacle_radius_range = config.get(
-        "obstacle_radius_range_m"
-    ) or [4.0, 22.0]
     kwargs = dict(
-        scene_type=config.get("scene_type", "spheres"),
         terrain_resolution=config.get("terrain_resolution_m", 20.0),
         terrain_peak_count_range=tuple(
             config.get("terrain_peak_count_range", [18, 30])
@@ -47,18 +43,16 @@ def _make_env(config, episode_steps, moving_obstacles=False,
         terrain_cruise_height=config.get(
             "terrain_cruise_height_m", 30.0
         ),
-        include_depth_error_observation=config.get(
-            "include_depth_error_observation",
-            config.get("scene_type", "spheres") == "terrain",
-        ),
         depth_hold_weight=config.get("depth_hold_weight", 0.2),
         depth_hold_scale=config.get("depth_hold_scale_m", 10.0),
         dt=config.get("dt", 0.1),
         max_steps=episode_steps,
+        terminal_timeout=config.get("terminal_timeout", False),
         speed_min=config.get("speed_min_mps", 1.0),
         speed_max=config.get("speed_max_mps", 50.0 * KNOT_MPS),
-        cruise_speed_range=tuple(config.get("cruise_speed_range_mps",
-                                            [5.0 * KNOT_MPS, 50.0 * KNOT_MPS])),
+        cruise_speed_range=tuple(config.get(
+            "cruise_speed_range_mps", [5.0 * KNOT_MPS, 50.0 * KNOT_MPS]
+        )),
         max_accel=config.get("max_accel_mps2", 2.5),
         max_decel=config.get("max_decel_mps2", 3.0),
         max_yaw_rate=config.get("max_yaw_rate_rad_s", 0.8),
@@ -67,42 +61,37 @@ def _make_env(config, episode_steps, moving_obstacles=False,
         min_turn_radius=config.get("min_turn_radius_m", 25.0),
         max_pitch_rate=config.get("max_pitch_rate_rad_s", 0.20),
         max_pitch=config.get("max_pitch_rad", 0.35),
+        uuv_length=config.get("uuv_length_m", 2.0),
+        uuv_diameter=config.get("uuv_diameter_m", 0.32),
         goal_radius=config.get("goal_radius_m", 5.0),
-        obstacle_count_range=tuple(obstacle_count_range),
-        obstacle_radius_range=tuple(obstacle_radius_range),
-        obstacle_distribution=config.get(
-            "obstacle_distribution", "uniform"
-        ),
         sensor_backend=config.get("sensor_backend", "cpu"),
         sensor_device=config.get("sensor_device", "cuda"),
-        goal_distance_range=tuple(config.get("goal_distance_range_m", [120, 450])),
+        goal_distance_range=tuple(config.get(
+            "goal_distance_range_m", [650.0, 900.0]
+        )),
         dijkstra_resolution=config.get("dijkstra_resolution_m", 8.0),
-        path_refresh_steps=config.get("path_refresh_steps", 5),
-        dijkstra_potential_scale=config.get("dijkstra_potential_scale", 100.0),
-        use_dijkstra=config.get("use_dijkstra", True),
-        include_path_observation=config.get(
-            "include_path_observation", True
+        use_dijkstra=config.get(
+            "ppo_uses_dijkstra", config.get("use_dijkstra", False)
         ),
-        reward_mode=config.get("reward_mode", "dijkstra"),
+        build_teacher_path=False,
+        reward_mode=config.get("ppo_reward_mode", "euclidean"),
+        dijkstra_potential_scale=config.get(
+            "dijkstra_potential_scale", 100.0
+        ),
         distance_potential_scale=config.get(
             "distance_potential_scale", 250.0
         ),
         reward_gamma=config.get("gamma", 0.999),
-        obstacle_motion=(
-            "random"
-            if moving_obstacles and config.get("scene_type", "spheres")
-            == "spheres"
-            else "static"
-        ),
-        obstacle_speed_range=obstacle_speed_range,
-        obstacle_turn_rate_rad_s=obstacle_turn_rate_rad_s,
-        dijkstra_replan_steps=config.get("dijkstra_replan_steps", 0),
-        sonar_history_length=config.get("sonar_history_length", 0),
-        sonar_history_stride=config.get("sonar_history_stride", 1),
+        sonar_history_length=config.get("sonar_history_length", 8),
+        sonar_history_stride=config.get("sonar_history_stride", 4),
     )
     if bounds is not None:
         kwargs["planning_bounds"] = (bounds[0], bounds[1])
-    return KinematicUUVEnv(**kwargs)
+    return kwargs
+
+
+def _make_env(config, episode_steps):
+    return KinematicUUVEnv(**_environment_kwargs(config, episode_steps))
 
 
 def _save_trajectory(path, record):
@@ -113,29 +102,27 @@ def _save_trajectory(path, record):
         speed=np.asarray(record["speed"]),
         actions=np.asarray(record["actions"]),
         yaw_rate=np.asarray(record["yaw_rate"]),
+        clearance_m=np.asarray(record["clearance_m"]),
         goal=np.asarray(record["goal"]),
         goal_radius_m=np.asarray(record["goal_radius_m"]),
-        obstacles=np.asarray(record["obstacles"]),
+        uuv_length_m=np.asarray(record["uuv_length_m"]),
+        uuv_diameter_m=np.asarray(record["uuv_diameter_m"]),
+        uuv_collision_radius_m=np.asarray(
+            record["uuv_collision_radius_m"]
+        ),
+        depth_reference_m=np.asarray(record["depth_reference_m"]),
         cruise_speed_mps=np.asarray(record["cruise_speed_mps"]),
         success=np.asarray(record["success"]),
         seed=np.asarray(record["seed"]),
         target_speed_knots=np.asarray(record["target_speed_knots"]),
-        dt=np.asarray(record.get("dt", 0.1)),
-        obstacle_positions=np.asarray(record.get("obstacle_positions", [])),
-        obstacles_initial=np.asarray(record.get("obstacles_initial", [])),
-        obstacles_final=np.asarray(record.get("obstacles_final", [])),
-        obstacle_motion=np.asarray(record.get("obstacle_motion", "static")),
-        max_obstacle_speed_mps=np.asarray(
-            record.get("max_obstacle_speed_mps", 0.0)
-        ),
-        scene_type=np.asarray(record.get("scene_type", "spheres")),
-        terrain_height=np.asarray(record.get("terrain_height", [])),
-        terrain_x=np.asarray(record.get("terrain_x", [])),
-        terrain_y=np.asarray(record.get("terrain_y", [])),
+        dt=np.asarray(record["dt"]),
+        terrain_height=np.asarray(record["terrain_height"]),
+        terrain_x=np.asarray(record["terrain_x"]),
+        terrain_y=np.asarray(record["terrain_y"]),
     )
 
 
-def run_episode(env, model, seed, speed_knots):
+def run_episode(env, model, seed, speed_knots, depth_tolerance):
     env.cruise_speed_override = speed_knots * KNOT_MPS
     observation, _ = env.reset(seed=seed)
     position = [env.state["position"].copy()]
@@ -143,16 +130,9 @@ def run_episode(env, model, seed, speed_knots):
     speed = [env.state["speed"]]
     actions = []
     yaw_rate = [env.state["yaw_rate"]]
-    terrain_meta = (
-        env.terrain.metadata() if env.terrain is not None else {}
-    )
-    obstacles_initial = np.asarray([
-        [*center, radius] for center, radius in env.obstacles
-    ])
-    obstacle_positions = [
-        np.asarray([center for center, _ in env.obstacles], dtype=float)
-    ]
-    max_clearance = float("inf")
+    clearances = [env._body_pose_clearance()]
+    depth_errors = []
+    max_lat_accel = 0.0
     total_reward = 0.0
     steps = 0
     info = {}
@@ -164,39 +144,50 @@ def run_episode(env, model, seed, speed_knots):
         rotation.append([0.0, env.state["pitch"], env.state["yaw"]])
         speed.append(env.state["speed"])
         yaw_rate.append(env.state["yaw_rate"])
-        if env.obstacle_motion != "static":
-            obstacle_positions.append(np.asarray(
-                [center for center, _ in env.obstacles], dtype=float
-            ))
-        max_clearance = min(max_clearance, float(info["clearance_m"]))
+        clearances.append(float(info["clearance_m"]))
+        depth_errors.append(float(info["depth_hold_error_m"]))
+        max_lat_accel = max(
+            max_lat_accel,
+            float(info["speed_mps"]) * abs(float(info["yaw_rate_rad_s"])),
+        )
         total_reward += reward
         steps += 1
         if terminated or truncated:
             break
+
+    depth_errors = np.asarray(depth_errors, dtype=float)
+    clearances = np.asarray(clearances, dtype=float)
+    speed_values = np.asarray(speed, dtype=float)
     result = {
         "target_speed_knots": float(speed_knots),
         "seed": int(seed),
         "success": int(bool(info.get("reached", False))),
         "collision": int(bool(info.get("collision", False))),
         "out_of_bounds": int(bool(info.get("out_of_bounds", False))),
-        "timeout": int(truncated and not terminated),
+        "timeout": int(info["timeout"]),
         "steps": steps,
         "time_s": steps * env.dt,
         "reward": float(total_reward),
-        "final_distance_m": float(info.get("distance_to_goal", np.nan)),
-        "mean_speed_mps": float(np.mean(speed)),
-        "max_speed_mps": float(np.max(speed)),
-        "min_clearance_m": max_clearance,
-        "max_abs_yaw_rate_rad_s": float(np.max(np.abs(yaw_rate))),
-        "max_lat_accel_mps2": float(np.max(
-            np.asarray(speed) * np.abs(np.asarray(yaw_rate))
+        "final_distance_m": float(
+            info.get("distance_to_goal", np.nan)
+        ),
+        "mean_speed_mps": float(speed_values[1:].mean()),
+        "max_speed_mps": float(speed_values.max()),
+        "min_clearance_m": float(clearances.min()),
+        "mean_depth_error_m": float(depth_errors.mean()),
+        "max_depth_error_m": float(depth_errors.max()),
+        "final_depth_error_m": float(
+            info.get("depth_hold_error_m", np.nan)
+        ),
+        "depth_rms_m": float(np.sqrt(np.mean(depth_errors ** 2))),
+        "depth_band_ratio": float(np.mean(
+            depth_errors <= depth_tolerance
         )),
-        "max_abs_pitch_rad": float(np.max(np.abs(np.asarray(rotation)[:, 1]))),
-        "obstacle_motion": env.obstacle_motion,
-        "scene_type": env.scene_type,
-        "max_obstacle_speed_mps": float(
-            env.obstacle_speeds.max()
-        ) if env.obstacle_speeds.size else 0.0,
+        "max_abs_yaw_rate_rad_s": float(np.max(np.abs(yaw_rate))),
+        "max_lat_accel_mps2": max_lat_accel,
+        "max_abs_pitch_rad": float(np.max(
+            np.abs(np.asarray(rotation)[:, 1])
+        )),
         "path_length_m": float(np.linalg.norm(
             np.diff(np.asarray(position), axis=0), axis=1
         ).sum()),
@@ -207,37 +198,27 @@ def run_episode(env, model, seed, speed_knots):
         "speed": speed,
         "actions": actions,
         "yaw_rate": yaw_rate,
+        "clearance_m": clearances,
         "goal": env.goal.copy(),
         "goal_radius_m": env.goal_radius,
-        "obstacles": np.asarray([
-            [*center, radius] for center, radius in env.obstacles
-        ]),
-        "obstacles_initial": obstacles_initial,
-        "obstacles_final": np.asarray([
-            [*center, radius] for center, radius in env.obstacles
-        ]),
-        "obstacle_positions": np.asarray(obstacle_positions),
-        "obstacle_motion": env.obstacle_motion,
-        "scene_type": env.scene_type,
-        "max_obstacle_speed_mps": (
-            float(env.obstacle_speeds.max())
-            if env.obstacle_speeds.size else 0.0
-        ),
+        "uuv_length_m": env.uuv_length,
+        "uuv_diameter_m": env.uuv_diameter,
+        "uuv_collision_radius_m": env.uuv_radius,
+        "depth_reference_m": env.depth_reference,
         "cruise_speed_mps": env.cruise_speed,
         "success": bool(info.get("reached", False)),
         "seed": seed,
         "target_speed_knots": speed_knots,
         "dt": env.dt,
+        **env.terrain.metadata(),
     }
-    trajectory.update(terrain_meta)
     return result, trajectory
 
 
 def write_metrics(path, rows):
     path.parent.mkdir(parents=True, exist_ok=True)
-    fields = list(rows[0])
     with path.open("w", newline="", encoding="utf-8") as stream:
-        writer = csv.DictWriter(stream, fieldnames=fields)
+        writer = csv.DictWriter(stream, fieldnames=list(rows[0]))
         writer.writeheader()
         writer.writerows(rows)
     speeds = sorted(set(row["target_speed_knots"] for row in rows))
@@ -248,14 +229,35 @@ def write_metrics(path, rows):
             "target_speed_knots": speed,
             "episodes": len(subset),
             "success_rate": float(np.mean([row["success"] for row in subset])),
-            "collision_rate": float(np.mean([row["collision"] for row in subset])),
+            "collision_rate": float(np.mean([
+                row["collision"] for row in subset
+            ])),
             "out_of_bounds_rate": float(np.mean([
                 row["out_of_bounds"] for row in subset
             ])),
-            "timeout_rate": float(np.mean([row["timeout"] for row in subset])),
-            "mean_time_s": float(np.mean([row["time_s"] for row in subset])),
+            "timeout_rate": float(np.mean([
+                row["timeout"] for row in subset
+            ])),
+            "mean_time_s": float(np.mean([
+                row["time_s"] for row in subset
+            ])),
             "mean_speed_mps": float(np.mean([
                 row["mean_speed_mps"] for row in subset
+            ])),
+            "mean_depth_error_m": float(np.mean([
+                row["mean_depth_error_m"] for row in subset
+            ])),
+            "max_depth_error_m": float(np.max([
+                row["max_depth_error_m"] for row in subset
+            ])),
+            "mean_final_depth_error_m": float(np.mean([
+                row["final_depth_error_m"] for row in subset
+            ])),
+            "mean_depth_band_ratio": float(np.mean([
+                row["depth_band_ratio"] for row in subset
+            ])),
+            "min_clearance_m": float(np.min([
+                row["min_clearance_m"] for row in subset
             ])),
             "max_lat_accel_mps2": float(np.max([
                 row["max_lat_accel_mps2"] for row in subset
@@ -266,23 +268,55 @@ def write_metrics(path, rows):
 
 def write_summary(path, summary):
     path.parent.mkdir(parents=True, exist_ok=True)
-    fields = list(summary[0])
     with path.open("w", newline="", encoding="utf-8") as stream:
-        writer = csv.DictWriter(stream, fieldnames=fields)
+        writer = csv.DictWriter(stream, fieldnames=list(summary[0]))
         writer.writeheader()
         writer.writerows(summary)
 
 
+def paired_outcomes(pairs):
+    """Count changes on matched terrains separately for each cruise speed."""
+    groups = {}
+    for baseline, candidate in pairs:
+        speed = candidate["target_speed_knots"]
+        if (baseline["target_speed_knots"], baseline["seed"]) != (speed, candidate["seed"]):
+            raise ValueError("paired episodes must have the same speed and seed")
+        counts = groups.setdefault(speed, {
+            "target_speed_knots": speed, "episodes": 0,
+            "gained_successes": 0, "lost_successes": 0,
+            "new_collisions": 0, "avoided_collisions": 0,
+        })
+        counts["episodes"] += 1
+        counts["gained_successes"] += candidate["success"] > baseline["success"]
+        counts["lost_successes"] += candidate["success"] < baseline["success"]
+        counts["new_collisions"] += candidate["collision"] > baseline["collision"]
+        counts["avoided_collisions"] += candidate["collision"] < baseline["collision"]
+    return [groups[speed] for speed in sorted(groups)]
+
+
 def plot_summary(summary, output):
     speeds = [row["target_speed_knots"] for row in summary]
-    success = [100.0 * row["success_rate"] for row in summary]
-    fig, ax = plt.subplots(figsize=(8, 5))
-    ax.bar(speeds, success, width=max(1.0, min(np.diff(speeds), default=5.0) * 0.55))
-    ax.set_xlabel("Target speed (knots)")
-    ax.set_ylabel("Success rate (%)")
-    ax.set_ylim(0, 105)
-    ax.grid(axis="y")
-    ax.set_title("Kinematic policy success by speed")
+    fig, (success_ax, depth_ax) = plt.subplots(1, 2, figsize=(11, 4.5))
+    success_ax.bar(
+        speeds,
+        [100.0 * row["success_rate"] for row in summary],
+        width=0.55,
+    )
+    success_ax.set_ylim(0, 105)
+    success_ax.set_xlabel("Target speed (knots)")
+    success_ax.set_ylabel("Success rate (%)")
+    success_ax.set_title("Terrain navigation success")
+    success_ax.grid(axis="y", alpha=0.25)
+    depth_ax.bar(
+        speeds,
+        [row["mean_depth_error_m"] for row in summary],
+        width=0.55,
+        color="#d97706",
+    )
+    depth_ax.set_xlabel("Target speed (knots)")
+    depth_ax.set_ylabel("Mean depth error (m)")
+    depth_ax.set_title("Depth-hold deviation")
+    depth_ax.grid(axis="y", alpha=0.25)
     fig.tight_layout()
     path = output / "evaluation.png"
     fig.savefig(path, dpi=150)
@@ -293,78 +327,46 @@ def plot_summary(summary, output):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("model", type=Path)
+    parser.add_argument("--baseline-model", type=Path,
+                        help="evaluate a reference checkpoint on the same terrains and device")
     parser.add_argument(
-        "--output", type=Path,
-        default=Path("output_model/kinematic_eval"),
+        "--output",
+        type=Path,
+        default=Path("output_model/terrain_eval"),
     )
-    parser.add_argument("--episode-steps", type=int, default=1000)
+    parser.add_argument("--episode-steps", type=int, default=800)
     parser.add_argument("--episodes-per-speed", type=int, default=100)
     parser.add_argument("--speeds-knots", type=float, nargs="+",
                         default=[50.0])
     parser.add_argument("--seed", type=int, default=100)
-    parser.add_argument("--save-trajectories", action=argparse.BooleanOptionalAction,
-                        default=True)
-    parser.add_argument("--device", default="cuda",
-                        help="PyTorch device: cuda, cuda:0, cpu, or auto")
     parser.add_argument(
-        "--moving-obstacles", action=argparse.BooleanOptionalAction,
-        default=False,
-        help="legacy spherical-scene obstacle motion",
+        "--save-trajectories",
+        action=argparse.BooleanOptionalAction,
+        default=True,
     )
-    parser.add_argument(
-        "--obstacle-speed-min-knots", type=float, default=1.0,
-        help="minimum obstacle speed in knots",
-    )
-    parser.add_argument(
-        "--obstacle-speed-max-knots", type=float, default=10.0,
-        help="maximum obstacle speed in knots",
-    )
-    parser.add_argument("--obstacle-turn-rate-rad-s", type=float, default=0.15)
-    parser.add_argument("--dijkstra-replan-steps", type=int)
+    parser.add_argument("--depth-tolerance", type=float, default=5.0)
+    parser.add_argument("--device", default="cuda")
     args = parser.parse_args()
     if args.episodes_per_speed <= 0 or args.episode_steps <= 0:
         parser.error("episode counts must be positive")
+    if args.depth_tolerance <= 0.0:
+        parser.error("depth-tolerance must be positive")
 
     config = _load_config(args.model)
-    observation_type = config.get("observation_type")
-    if observation_type not in {
-        "kinematic_sonar_path_v1",
-        "kinematic_sonar_lstm_path_v2",
-        "kinematic_sonar_goal_v2",
-        "kinematic_sonar_lstm_goal_v3",
-        "kinematic_sonar_lstm_seabed_v4",
-    }:
-        parser.error("model uses an unsupported observation configuration")
+    if config.get("observation_type") != SUPPORTED_OBSERVATION:
+        parser.error("model is not a seabed-v4 terrain checkpoint")
     device = resolve_device(args.device)
     configure_torch(device)
-    if args.obstacle_speed_min_knots < 0.0 or (
-            args.obstacle_speed_max_knots < args.obstacle_speed_min_knots):
-        parser.error("invalid obstacle speed range")
-    if args.obstacle_speed_max_knots > 50.0:
-        parser.error("obstacle-speed-max-knots must not exceed 50 knots")
-    if args.obstacle_speed_max_knots * KNOT_MPS > config.get(
-            "speed_max_mps", 50.0 * KNOT_MPS):
-        parser.error(
-            "obstacle-speed-max-knots must not exceed UUV maximum speed"
-        )
-    if args.obstacle_turn_rate_rad_s < 0.0:
-        parser.error("obstacle-turn-rate-rad-s must be nonnegative")
-    if args.dijkstra_replan_steps is not None:
-        if args.dijkstra_replan_steps < 0:
-            parser.error("dijkstra-replan-steps must be nonnegative")
-        config["dijkstra_replan_steps"] = args.dijkstra_replan_steps
-    env = _make_env(
-        config, args.episode_steps,
-        moving_obstacles=args.moving_obstacles,
-        obstacle_speed_range=(
-            args.obstacle_speed_min_knots * KNOT_MPS,
-            args.obstacle_speed_max_knots * KNOT_MPS,
-        ),
-        obstacle_turn_rate_rad_s=args.obstacle_turn_rate_rad_s,
-    )
-    model = PPO.load(str(args.model), device=str(device))
+    env = _make_env(config, args.episode_steps)
+    model = load_ppo(str(args.model), device=str(device))
     if model.observation_space != env.observation_space:
         raise ValueError("model observation space differs from environment")
+    baseline = None
+    if args.baseline_model is not None:
+        baseline = load_ppo(str(args.baseline_model), device=str(device))
+        if (baseline.observation_space != env.observation_space
+                or baseline.action_space != env.action_space):
+            raise ValueError("baseline observation or action space differs from environment")
     args.output.mkdir(parents=True, exist_ok=True)
     csv_dir = args.output / "csv"
     csv_dir.mkdir(parents=True, exist_ok=True)
@@ -373,21 +375,34 @@ def main():
         trajectory_dir.mkdir(parents=True, exist_ok=True)
 
     rows = []
+    baseline_rows = []
     try:
         for speed in args.speeds_knots:
             for episode in range(args.episodes_per_speed):
                 seed = args.seed + episode
-                result, trajectory = run_episode(env, model, seed, speed)
+                result, trajectory = run_episode(
+                    env,
+                    model,
+                    seed,
+                    speed,
+                    args.depth_tolerance,
+                )
                 rows.append(result)
                 if args.save_trajectories:
                     _save_trajectory(
                         trajectory_dir / f"speed{int(speed)}_seed{seed}.npz",
                         trajectory,
                     )
+                if baseline is not None:
+                    reference, _ = run_episode(env, baseline, seed, speed, args.depth_tolerance)
+                    baseline_rows.append(reference)
                 print(
-                    f"speed={speed:g} kn seed={seed} success={result['success']} "
-                    f"collision={result['collision']} oob={result['out_of_bounds']} "
-                    f"time={result['time_s']:.1f}s final={result['final_distance_m']:.1f}m",
+                    f"speed={speed:g} kn seed={seed} "
+                    f"success={result['success']} "
+                    f"collision={result['collision']} "
+                    f"depth={result['mean_depth_error_m']:.2f}m "
+                    f"time={result['time_s']:.1f}s "
+                    f"final={result['final_distance_m']:.1f}m",
                     flush=True,
                 )
     finally:
@@ -396,15 +411,32 @@ def main():
     csv_path = csv_dir / "evaluation_metrics.csv"
     summary = write_metrics(csv_path, rows)
     write_summary(csv_dir / "evaluation_summary.csv", summary)
+    if baseline is not None:
+        write_metrics(csv_dir / "baseline_metrics.csv", baseline_rows)
+        comparison = paired_outcomes(zip(baseline_rows, rows, strict=True))
+        report = {"model": str(args.model), "baseline": str(args.baseline_model),
+                  "device": str(device), "sensor_backend": env.sensor_backend,
+                  "episode_steps": args.episode_steps, "by_speed": comparison}
+        (args.output / "paired_comparison.json").write_text(
+            json.dumps(report, indent=2) + "\n", encoding="utf-8"
+        )
+        for group in comparison:
+            print(f"speed={group['target_speed_knots']:g} kn paired with baseline: "
+                  f"gained/lost successes={group['gained_successes']}/{group['lost_successes']}, "
+                  f"new/avoided collisions={group['new_collisions']}/{group['avoided_collisions']}")
     (args.output / "evaluation_summary.json").write_text(
-        json.dumps(summary, indent=2) + "\n", encoding="utf-8"
+        json.dumps(summary, indent=2) + "\n",
+        encoding="utf-8",
     )
     png_path = plot_summary(summary, args.output)
     for row in summary:
         print(
             f"speed={row['target_speed_knots']:g} kn: "
-            f"success={row['success_rate']:.0%}, collisions={row['collision_rate']:.0%}, "
-            f"oob={row['out_of_bounds_rate']:.0%}, timeout={row['timeout_rate']:.0%}"
+            f"success={row['success_rate']:.0%}, "
+            f"collisions={row['collision_rate']:.0%}, "
+            f"depth={row['mean_depth_error_m']:.2f}m, "
+            f"oob={row['out_of_bounds_rate']:.0%}, "
+            f"timeout={row['timeout_rate']:.0%}"
         )
     print(f"Saved {csv_path}")
     print(f"Saved {png_path}")

@@ -1,0 +1,80 @@
+[
+  {
+    "seed": 7000,
+    "terrain_height_min_m": 1.2240724563598633,
+    "terrain_height_mean_m": 18.379091262817383,
+    "terrain_height_max_m": 58.603126525878906,
+    "start_clearance_m": 27.5,
+    "goal_clearance_m": 15.454829216003418,
+    "direct_path_blocked": false,
+    "direct_path_min_clearance_m": 3.8332290649414062,
+    "reachable": true,
+    "dijkstra_occupancy_ratio": 0.27094024744400685,
+    "image": "docs/figures/terrain_preview_20261129/terrain_seed7000.png"
+  },
+  {
+    "seed": 7001,
+    "terrain_height_min_m": 0.4000000059604645,
+    "terrain_height_mean_m": 18.372678756713867,
+    "terrain_height_max_m": 57.6960334777832,
+    "start_clearance_m": 27.5,
+    "goal_clearance_m": 13.244682312011719,
+    "direct_path_blocked": false,
+    "direct_path_min_clearance_m": 1.370138168334961,
+    "reachable": true,
+    "dijkstra_occupancy_ratio": 0.27086565620400205,
+    "image": "docs/figures/terrain_preview_20261129/terrain_seed7001.png"
+  },
+  {
+    "seed": 7002,
+    "terrain_height_min_m": 0.4000000059604645,
+    "terrain_height_mean_m": 12.797784805297852,
+    "terrain_height_max_m": 62.0,
+    "start_clearance_m": 27.5,
+    "goal_clearance_m": 22.419862270355225,
+    "direct_path_blocked": false,
+    "direct_path_min_clearance_m": 2.015787124633789,
+    "reachable": true,
+    "dijkstra_occupancy_ratio": 0.2196189879460556,
+    "image": "docs/figures/terrain_preview_20261129/terrain_seed7002.png"
+  },
+  {
+    "seed": 7003,
+    "terrain_height_min_m": 0.4000000059604645,
+    "terrain_height_mean_m": 12.781259536743164,
+    "terrain_height_max_m": 55.88934326171875,
+    "start_clearance_m": 27.5,
+    "goal_clearance_m": 28.0917307138443,
+    "direct_path_blocked": false,
+    "direct_path_min_clearance_m": 9.69232177734375,
+    "reachable": true,
+    "dijkstra_occupancy_ratio": 0.22454698253570435,
+    "image": "docs/figures/terrain_preview_20261129/terrain_seed7003.png"
+  },
+  {
+    "seed": 7004,
+    "terrain_height_min_m": 0.4000000059604645,
+    "terrain_height_mean_m": 11.272651672363281,
+    "terrain_height_max_m": 60.846805572509766,
+    "start_clearance_m": 27.5,
+    "goal_clearance_m": 26.993369102478027,
+    "direct_path_blocked": false,
+    "direct_path_min_clearance_m": 14.035432815551758,
+    "reachable": true,
+    "dijkstra_occupancy_ratio": 0.20886790388670087,
+    "image": "docs/figures/terrain_preview_20261129/terrain_seed7004.png"
+  },
+  {
+    "seed": 7005,
+    "terrain_height_min_m": 0.7963632345199585,
+    "terrain_height_mean_m": 15.744461059570312,
+    "terrain_height_max_m": 60.23122024536133,
+    "start_clearance_m": 27.5,
+    "goal_clearance_m": 19.93146514892578,
+    "direct_path_blocked": false,
+    "direct_path_min_clearance_m": 10.000997543334961,
+    "reachable": true,
+    "dijkstra_occupancy_ratio": 0.24691938178780284,
+    "image": "docs/figures/terrain_preview_20261129/terrain_seed7005.png"
+  }
+]

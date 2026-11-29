@@ -10,6 +10,7 @@ import matplotlib.pyplot as plt
 import numpy as np
 
 from kinematic_uuv.env import KNOT_MPS, KinematicUUVEnv
+from kinematic_uuv.terrain import SeabedTerrain
 
 
 def _speed_action(env, target_speed):
@@ -18,15 +19,21 @@ def _speed_action(env, target_speed):
     ) - 1.0
 
 
-def _clear_obstacles(env):
-    env.obstacles = []
+def _prepare_free_space(env):
+    env.terrain = SeabedTerrain(
+        np.zeros_like(env.terrain.height_grid),
+        env.terrain.x_axis,
+        env.terrain.y_axis,
+    )
+    env.sonar.set_scene(env.terrain)
+    env.state["position"] = np.array([0.0, 0.0, 50.0], dtype=float)
+    env.depth_reference = 50.0
     env.goal = np.array([650.0, 0.0, 50.0], dtype=float)
-    env._build_cost_field()
 
 
 def _run_acceleration(env, target_speed, max_seconds):
     observation, _ = env.reset(seed=0)
-    _clear_obstacles(env)
+    _prepare_free_space(env)
     start = env.state["position"].copy()
     speed_action = _speed_action(env, target_speed)
     speed_history = []
@@ -55,7 +62,7 @@ def _run_acceleration(env, target_speed, max_seconds):
 
 def _run_turn(env, target_speed, max_seconds):
     observation, _ = env.reset(seed=0)
-    _clear_obstacles(env)
+    _prepare_free_space(env)
     speed_action = _speed_action(env, target_speed)
     for _ in range(int(max_seconds / env.dt)):
         observation, _, terminated, truncated, _ = env.step(
@@ -92,7 +99,7 @@ def _run_turn(env, target_speed, max_seconds):
 
 def _run_braking(env, target_speed, max_seconds):
     observation, _ = env.reset(seed=0)
-    _clear_obstacles(env)
+    _prepare_free_space(env)
     speed_action = _speed_action(env, target_speed)
     for _ in range(int(max_seconds / env.dt)):
         observation, _, terminated, truncated, _ = env.step(
@@ -131,7 +138,7 @@ def main():
     args.output.mkdir(parents=True, exist_ok=True)
     csv_dir = args.output / "csv"
     csv_dir.mkdir(parents=True, exist_ok=True)
-    env = KinematicUUVEnv(max_steps=2_000, scene_type="spheres")
+    env = KinematicUUVEnv(max_steps=2_000, use_dijkstra=False)
     rows = []
     try:
         for speed_knots in args.speeds_knots:

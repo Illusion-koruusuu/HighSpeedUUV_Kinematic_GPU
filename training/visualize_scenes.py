@@ -253,7 +253,6 @@ def main():
         parser.error("terrain-cruise-height must be positive")
 
     env_kwargs = {
-        "scene_type": "terrain",
         "terrain_resolution": args.terrain_resolution,
         "terrain_peak_count_range": (
             args.min_terrain_peaks, args.max_terrain_peaks

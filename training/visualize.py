@@ -57,23 +57,16 @@ def _load(path):
 
 def _terrain_from(data):
     if "terrain_height" not in data or np.asarray(data["terrain_height"]).size == 0:
-        return None
+        raise ValueError("trajectory does not contain seabed terrain data")
     return SeabedTerrain(
         data["terrain_height"], data["terrain_x"], data["terrain_y"]
     )
 
 
-def _clearance(position, obstacles, terrain=None):
-    if terrain is not None:
-        return position[:, 2] - terrain.height(
-            position[:, 0], position[:, 1]
-        )
-    if len(obstacles) == 0:
-        return np.full(len(position), np.inf)
-    distances = np.linalg.norm(
-        position[:, None, :] - obstacles[None, :, :3], axis=2
-    )
-    return np.min(distances - obstacles[None, :, 3], axis=1)
+def _clearance(position, terrain, uuv_radius=0.0):
+    return position[:, 2] - terrain.height(
+        position[:, 0], position[:, 1]
+    ) - float(uuv_radius)
 
 
 def _summary(data, dt):
@@ -83,8 +76,9 @@ def _summary(data, dt):
     yaw_rate = np.asarray(data["yaw_rate"], dtype=float)
     goal = np.asarray(data["goal"], dtype=float)
     goal_radius = float(data.get("goal_radius_m", 5.0))
-    obstacles = np.asarray(data["obstacles"], dtype=float)
     terrain = _terrain_from(data)
+    uuv_radius = float(data.get("uuv_collision_radius_m", 0.0))
+    stored_clearance = np.asarray(data.get("clearance_m", []), dtype=float)
     segment_lengths = np.linalg.norm(np.diff(position, axis=0), axis=1)
     return {
         "success": bool(data["success"]),
@@ -95,8 +89,10 @@ def _summary(data, dt):
         "path_length_m": float(segment_lengths.sum()),
         "final_distance_to_goal_m": float(np.linalg.norm(position[-1] - goal)),
         "goal_radius_m": goal_radius,
-        "min_obstacle_clearance_m": float(
-            _clearance(position, obstacles, terrain).min()
+        "min_terrain_clearance_m": float(
+            stored_clearance.min()
+            if stored_clearance.size
+            else _clearance(position, terrain, uuv_radius).min()
         ),
         "max_abs_pitch_deg": float(np.rad2deg(np.abs(rotation[:, 1]).max())),
         "max_abs_yaw_rate_deg_s": float(np.rad2deg(np.abs(yaw_rate).max())),
@@ -105,7 +101,7 @@ def _summary(data, dt):
     }
 
 
-def _draw_sphere(ax, center, radius, color, label, alpha=0.18):
+def _draw_goal_marker(ax, center, radius, color, label, alpha=0.18):
     u = np.linspace(0.0, 2.0 * np.pi, 16)
     v = np.linspace(0.0, np.pi, 10)
     x = center[0] + radius * np.outer(np.cos(u), np.sin(v))
@@ -120,13 +116,18 @@ def plot_trajectory(data, path, dt):
     speed = np.asarray(data["speed"], dtype=float)
     rotation = np.asarray(data["roll_pitch_yaw"], dtype=float)
     yaw_rate = np.asarray(data["yaw_rate"], dtype=float)
-    obstacles = np.asarray(data["obstacles"], dtype=float)
     terrain = _terrain_from(data)
+    uuv_radius = float(data.get("uuv_collision_radius_m", 0.0))
     goal = np.asarray(data["goal"], dtype=float)
     goal_radius = float(data.get("goal_radius_m", 5.0))
     time = np.arange(len(speed)) * dt
     distance = np.linalg.norm(position - goal[None, :], axis=1)
-    clearance = _clearance(position, obstacles, terrain)
+    stored_clearance = np.asarray(data.get("clearance_m", []), dtype=float)
+    clearance = (
+        stored_clearance
+        if stored_clearance.size
+        else _clearance(position, terrain, uuv_radius)
+    )
 
     fig = plt.figure(figsize=(16, 10), constrained_layout=True)
     grid = fig.add_gridspec(2, 2)
@@ -140,43 +141,30 @@ def plot_trajectory(data, path, dt):
     )
     ax3d.plot(position[:, 0], position[:, 1], position[:, 2],
               color="royalblue", linewidth=1.0, alpha=0.7)
-    if terrain is not None:
-        grid_x, grid_y = np.meshgrid(terrain.x_axis, terrain.y_axis)
-        ax3d.plot_surface(
-            grid_x, grid_y, terrain.height_grid,
-            cmap="terrain", linewidth=0, alpha=0.72,
-        )
-    else:
-        for index, obstacle in enumerate(obstacles):
-            _draw_sphere(
-                ax3d, obstacle[:3], float(obstacle[3]), "orange",
-                "obstacle" if index == 0 else "_nolegend_",
-            )
-    _draw_sphere(ax3d, goal, goal_radius, "limegreen", "goal", alpha=0.25)
+    grid_x, grid_y = np.meshgrid(terrain.x_axis, terrain.y_axis)
+    ax3d.plot_surface(
+        grid_x, grid_y, terrain.height_grid,
+        cmap="terrain", linewidth=0, alpha=0.72,
+    )
+    _draw_goal_marker(
+        ax3d, goal, goal_radius, "limegreen", "goal", alpha=0.25
+    )
     ax3d.scatter(*position[0], color="black", s=55, label="start")
     ax3d.scatter(*position[-1], color="red", s=55, label="end")
     ax3d.set_xlabel("x (m)")
     ax3d.set_ylabel("y (m)")
     ax3d.set_zlabel("z (m)")
-    if terrain is None:
-        ax3d.invert_zaxis()
     ax3d.view_init(elev=28, azim=-65)
     bounds_parts = [
         position,
         goal[None, :] - goal_radius,
         goal[None, :] + goal_radius,
     ]
-    if terrain is not None:
-        bounds_parts.append(np.array([
-            [terrain.x_axis[0], terrain.y_axis[0], 0.0],
-            [terrain.x_axis[-1], terrain.y_axis[-1],
-             float(terrain.height_grid.max())],
-        ]))
-    elif len(obstacles):
-        bounds_parts.extend([
-            obstacles[:, :3] - obstacles[:, 3:4],
-            obstacles[:, :3] + obstacles[:, 3:4],
-        ])
+    bounds_parts.append(np.array([
+        [terrain.x_axis[0], terrain.y_axis[0], 0.0],
+        [terrain.x_axis[-1], terrain.y_axis[-1],
+         float(terrain.height_grid.max())],
+    ]))
     plot_bounds = np.vstack(bounds_parts)
     spans = np.maximum(plot_bounds.max(axis=0) - plot_bounds.min(axis=0), 1e-6)
     ax3d.set_box_aspect(spans)
@@ -215,7 +203,7 @@ def plot_trajectory(data, path, dt):
     ax_distance.plot(time, distance, color="crimson", alpha=0.55,
                      label="distance to goal")
     ax_distance.plot(time, clearance, color="darkorange", alpha=0.55,
-                     label="obstacle clearance")
+                     label="terrain clearance")
     ax_distance.set_ylabel("distance / clearance (m)")
     lines = ax_attitude.get_lines() + ax_distance.get_lines()
     ax_attitude.legend(lines, [line.get_label() for line in lines], fontsize=8)
@@ -266,7 +254,7 @@ def main():
         summaries.append(summary)
         print(
             f"{file.name}: success={summary['success']} "
-            f"clearance={summary['min_obstacle_clearance_m']:.2f}m "
+            f"clearance={summary['min_terrain_clearance_m']:.2f}m "
             f"final={summary['final_distance_to_goal_m']:.2f}m -> {output}",
             flush=True,
         )
