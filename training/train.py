@@ -92,6 +92,7 @@ def _run_metadata(args, env, full_speed_range, device):
         "uuv_length_m": env.uuv_length,
         "uuv_diameter_m": env.uuv_diameter,
         "uuv_collision_radius_m": env.uuv_radius,
+        "collision_margin_m": args.collision_margin,
         "goal_radius_m": env.goal_radius,
         "terrain_resolution_m": env.terrain_resolution,
         "terrain_peak_count_range": [
@@ -1006,6 +1007,10 @@ def main():
         help="capture radius; match the minimum turn radius order",
     )
     parser.add_argument(
+        "--collision-margin", type=float, default=0.0,
+        help="training-only hull inflation (m); evaluation keeps the true radius",
+    )
+    parser.add_argument(
         "--reward-mode",
         choices=("dijkstra", "euclidean"),
         default="dijkstra",
@@ -1214,8 +1219,8 @@ def main():
         parser.error("bc-near-goal-weight must be nonnegative")
     if args.bc_near_goal_distance <= 0.0:
         parser.error("bc-near-goal-distance must be positive")
-    if not 0.0 < args.target_speed_knots <= 50.0:
-        parser.error("target-speed-knots must be in (0, 50]")
+    if not 0.0 < args.target_speed_knots <= 70.0:
+        parser.error("target-speed-knots must be in (0, 70]")
     if min(
         args.max_yaw_rate,
         args.max_yaw_accel,
@@ -1228,6 +1233,8 @@ def main():
         parser.error(
             "motion limits and UUV dimensions must be positive"
         )
+    if args.collision_margin < 0.0:
+        parser.error("collision-margin must be nonnegative")
     if args.dijkstra_potential_scale <= 0.0:
         parser.error("dijkstra-potential-scale must be positive")
     if args.distance_potential_scale <= 0.0:
@@ -1288,6 +1295,7 @@ def main():
         "uuv_length": args.uuv_length,
         "uuv_diameter": args.uuv_diameter,
         "goal_radius": args.goal_radius,
+        "speed_max": args.target_speed_knots * KNOT_MPS,
         "sonar_history_length": args.sonar_history_length,
         "sonar_history_stride": args.sonar_history_stride,
         "sensor_backend": args.sensor_backend,
@@ -1354,6 +1362,7 @@ def main():
             seed=args.seed,
             env_kwargs=env_kwargs,
             prefetch_workers=args.prefetch_workers,
+            collision_margin=args.collision_margin,
         )
     else:
         train_raw = (

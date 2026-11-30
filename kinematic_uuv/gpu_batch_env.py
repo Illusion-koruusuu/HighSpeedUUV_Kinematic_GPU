@@ -25,6 +25,7 @@ class GpuTerrainVectorEnv(VecEnv):
         seed=0,
         env_kwargs=None,
         prefetch_workers=0,
+        collision_margin=0.0,
     ):
         self.num_envs = int(num_envs)
         self.tensor_device = torch.device(tensor_device)
@@ -53,6 +54,10 @@ class GpuTerrainVectorEnv(VecEnv):
             template,
             sensor_backend=reported_backend,
             sensor_device=reported_device,
+        )
+        # Training-only safety buffer: the evaluator keeps the true hull radius.
+        self.uuv_radius = float(self.uuv_radius) + max(
+            0.0, float(collision_margin)
         )
         template.close()
         self.base_seed = int(seed)
@@ -829,9 +834,40 @@ class GpuTerrainVectorEnv(VecEnv):
                 - previous_potential
             )
 
-        speed_error = (
-            (self.states[:, 3] - self.cruise_speed).abs()
+        speed = self.states[:, 3]
+        brake_speed = torch.sqrt(torch.clamp(
+            2.0 * self.max_decel * (distance - self.goal_radius),
+            min=0.0,
+        ))
+        terminal_speed = torch.clamp(
+            brake_speed, self.speed_min, self.cruise_speed
+        )
+        cruise_error = (
+            (speed - self.cruise_speed).abs()
             / max(self.cruise_speed, 1.0)
+        )
+        terminal_error = (
+            (speed - terminal_speed).abs()
+            / max(self.cruise_speed, 1.0)
+        )
+        braking = distance < (
+            self.cruise_speed * self.cruise_speed
+            / (2.0 * self.max_decel) + self.goal_radius
+        )
+        speed_penalty = torch.where(
+            braking, 0.8 * terminal_error, 0.8 * cruise_error
+        )
+        target_heading = torch.atan2(
+            self.goals[:, 1] - self.states[:, 1],
+            self.goals[:, 0] - self.states[:, 0],
+        )
+        heading_error = self._wrap_angle(
+            target_heading - self.states[:, 5]
+        ).abs()
+        alignment_penalty = torch.where(
+            distance < 100.0,
+            0.3 * heading_error / math.pi,
+            torch.zeros_like(heading_error),
         )
         near_goal_shaping = self.reward_gamma * (
             -torch.clamp(distance, max=50.0) / 50.0
@@ -848,7 +884,8 @@ class GpuTerrainVectorEnv(VecEnv):
         reward = (
             navigation_shaping
             + near_goal_shaping
-            - 0.1 * speed_error
+            - speed_penalty
+            - alignment_penalty
             - 0.2 * safety_penalty
             - depth_penalty
             - 0.02

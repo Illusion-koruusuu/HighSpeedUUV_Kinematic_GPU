@@ -1,4 +1,5 @@
 """Speed-constrained UUV navigation over static seabed terrain."""
+import math
 from collections import deque
 
 import gymnasium as gym
@@ -738,8 +739,35 @@ class KinematicUUVEnv(gym.Env):
             )
             navigation_shaping = distance_shaping
         observation = self._observe()
-        speed_error = abs(self.state["speed"] - self.cruise_speed) / max(
+        speed = float(self.state["speed"])
+        brake_speed = math.sqrt(max(
+            2.0 * self.max_decel * (distance - self.goal_radius), 0.0
+        ))
+        terminal_speed = min(
+            self.cruise_speed, max(self.speed_min, brake_speed)
+        )
+        cruise_error = abs(speed - self.cruise_speed) / max(
             self.cruise_speed, 1.0
+        )
+        terminal_error = abs(speed - terminal_speed) / max(
+            self.cruise_speed, 1.0
+        )
+        braking = distance < (
+            self.cruise_speed * self.cruise_speed
+            / (2.0 * self.max_decel) + self.goal_radius
+        )
+        speed_penalty = 0.8 * (
+            terminal_error if braking else cruise_error
+        )
+        target_heading = math.atan2(
+            self.goal[1] - self.state["position"][1],
+            self.goal[0] - self.state["position"][0],
+        )
+        heading_error = abs(self._wrap_angle(
+            target_heading - self.state["yaw"]
+        ))
+        alignment_penalty = (
+            0.3 * heading_error / math.pi if distance < 100.0 else 0.0
         )
         # Extra Euclidean potential in the last 50 m gives PPO a terminal
         # gradient without changing behaviour outside the capture region.
@@ -760,7 +788,8 @@ class KinematicUUVEnv(gym.Env):
         reward = (
             navigation_shaping
             + near_goal_shaping
-            - 0.1 * speed_error
+            - speed_penalty
+            - alignment_penalty
             - 0.2 * safety_penalty
             - depth_hold_penalty
             - 0.02
