@@ -65,6 +65,10 @@ class GpuTerrainVectorEnv(VecEnv):
             np.random.default_rng(self.base_seed + index)
             for index in range(self.num_envs)
         ]
+        self._current_rngs = [
+            np.random.default_rng(self.base_seed + 1_000_000 + index)
+            for index in range(self.num_envs)
+        ]
         self._closed = False
 
         lower, upper = self.planning_bounds
@@ -104,6 +108,11 @@ class GpuTerrainVectorEnv(VecEnv):
         )
         self.depth_references = torch.zeros(
             self.num_envs,
+            dtype=torch.float32,
+            device=self.tensor_device,
+        )
+        self.currents = torch.zeros(
+            (self.num_envs, 3),
             dtype=torch.float32,
             device=self.tensor_device,
         )
@@ -242,7 +251,7 @@ class GpuTerrainVectorEnv(VecEnv):
             "dijkstra_potential_scale", "distance_potential_scale",
             "reward_gamma", "sonar_history_length",
             "sonar_history_stride", "sensor_backend", "sensor_device",
-            "cruise_speed",
+            "cruise_speed", "current_speed_max", "sonar_noise_std",
         )
         for name in attributes:
             setattr(self, name, getattr(env, name))
@@ -407,6 +416,13 @@ class GpuTerrainVectorEnv(VecEnv):
                 self.num_envs,
                 *self.sonar_shape[1:],
             )
+            if self.sonar_noise_std > 0.0:
+                normalized = torch.clamp(
+                    normalized
+                    + torch.randn_like(normalized) * self.sonar_noise_std,
+                    0.0,
+                    1.0,
+                )
             channels.extend((
                 normalized,
                 hit.reshape_as(normalized),
@@ -522,7 +538,9 @@ class GpuTerrainVectorEnv(VecEnv):
             self.terrain_cruise_height,
             start_height + self.terrain_goal_clearance,
         )
-        for _ in range(50):
+        best_goal = None
+        best_height = float("inf")
+        for _ in range(200):
             distance = float(rng.uniform(*self.goal_distance_range))
             yaw = float(rng.uniform(-np.pi / 4.0, np.pi / 4.0))
             goal_xy = np.array([
@@ -533,8 +551,13 @@ class GpuTerrainVectorEnv(VecEnv):
             if goal_height + self.terrain_goal_clearance <= start_z:
                 goal = np.array([goal_xy[0], goal_xy[1], start_z])
                 break
+            if goal_height < best_height and goal_height < start_z:
+                best_height = goal_height
+                best_goal = np.array([goal_xy[0], goal_xy[1], start_z])
         else:
-            raise RuntimeError("failed to sample a valid seabed episode")
+            if best_goal is None:
+                raise RuntimeError("failed to sample a valid seabed episode")
+            goal = best_goal
         return terrain, start_z, goal
 
     def _build_cost_field(self, goal, terrain):
@@ -610,6 +633,7 @@ class GpuTerrainVectorEnv(VecEnv):
         goals = []
         depths = []
         costs = []
+        currents = []
         for index in indices.tolist():
             terrain, start_z, goal, cost = self._take_episode(index)
             self.terrain_objects[index] = terrain
@@ -618,6 +642,12 @@ class GpuTerrainVectorEnv(VecEnv):
             depths.append(start_z)
             if cost is not None:
                 costs.append(cost)
+            rng = self._current_rngs[index]
+            currents.append(self.current_speed_max * np.array([
+                rng.uniform(-1.0, 1.0),
+                rng.uniform(-1.0, 1.0),
+                rng.uniform(-0.3, 0.3),
+            ]))
         index_tensor = torch.as_tensor(
             indices, dtype=torch.long, device=self.tensor_device
         )
@@ -633,6 +663,11 @@ class GpuTerrainVectorEnv(VecEnv):
         )
         self.depth_references[index_tensor] = torch.as_tensor(
             depths,
+            dtype=torch.float32,
+            device=self.tensor_device,
+        )
+        self.currents[index_tensor] = torch.as_tensor(
+            np.stack(currents),
             dtype=torch.float32,
             device=self.tensor_device,
         )
@@ -792,7 +827,7 @@ class GpuTerrainVectorEnv(VecEnv):
             cos_pitch * torch.sin(self.states[:, 5]),
             -torch.sin(self.states[:, 6]),
         ), dim=1)
-        self.states[:, :3] += displacement
+        self.states[:, :3] += displacement + self.currents * self.dt
 
         distance = (self.goals - self.states[:, :3]).norm(dim=1)
         collided, clearance = self._body_swept_clearance(
@@ -987,6 +1022,10 @@ class GpuTerrainVectorEnv(VecEnv):
             self.base_seed = int(seed)
         self._rngs = [
             np.random.default_rng(self.base_seed + index)
+            for index in range(self.num_envs)
+        ]
+        self._current_rngs = [
+            np.random.default_rng(self.base_seed + 1_000_000 + index)
             for index in range(self.num_envs)
         ]
         self._discard_pending_episodes()

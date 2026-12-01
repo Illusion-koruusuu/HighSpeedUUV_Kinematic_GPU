@@ -27,7 +27,7 @@ digraph TrainingPipeline {
   ];
 
   scene [
-    label="1  静态海床地形\n18–30 个山体；高度 ≤ 62 m\n650–900 m；参考高度 30 m\n12 m 捕获半径；保持定深巡航",
+    label="1  静态海床地形\n18–30 个山体；高度 ≤ 62 m\n650–900 m；参考高度 30 m\n8 m 捕获；海流 + 声呐噪声；定深巡航",
     fillcolor="#FFF7ED",
     color="#FDBA74"
   ];
@@ -37,12 +37,12 @@ digraph TrainingPipeline {
     color="#86EFAC"
   ];
   ppo [
-    label="3  全量 PPO 微调\n8 帧声呐历史；Dijkstra 势 + 终端 50 m 距离势\nCritic warmup → EV ≥ 0.5 后开放 Actor\nBC 锚 0.3→0.02；actor 1e-5 / critic 3e-4",
+    label="3  70 节全量 PPO 微调\n8 帧声呐历史；Dijkstra 势 + 终端制动/对准\nCritic warmup → EV ≥ 0.5 后开放 Actor\nBC 锚 0.3→0.02；actor 1e-5 / critic 3e-4",
     fillcolor="#FEF2F2",
     color="#FCA5A5"
   ];
   eval [
-    label="4  地形评估与可视化\n200 开发地形 + 160 独立地形配对\n成功、碰撞、越界、超时\n深度误差、速度、净距、轨迹诊断",
+    label="4  地形评估与可视化\n200 开发地形 + 160 独立地形配对\n成功、碰撞、超时；定深/速度/净距\n逐回合轨迹诊断",
     fillcolor="#EFF6FF",
     color="#93C5FD"
   ];

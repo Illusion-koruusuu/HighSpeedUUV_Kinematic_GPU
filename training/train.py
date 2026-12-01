@@ -94,6 +94,8 @@ def _run_metadata(args, env, full_speed_range, device):
         "uuv_collision_radius_m": env.uuv_radius,
         "collision_margin_m": args.collision_margin,
         "goal_radius_m": env.goal_radius,
+        "current_speed_max_mps": env.current_speed_max,
+        "sonar_noise_std": env.sonar_noise_std,
         "terrain_resolution_m": env.terrain_resolution,
         "terrain_peak_count_range": [
             env.terrain_peak_count_min, env.terrain_peak_count_max
@@ -1003,8 +1005,16 @@ def main():
     parser.add_argument("--uuv-length", type=float, default=2.0)
     parser.add_argument("--uuv-diameter", type=float, default=0.32)
     parser.add_argument(
-        "--goal-radius", type=float, default=12.0,
+        "--goal-radius", type=float, default=8.0,
         help="capture radius; match the minimum turn radius order",
+    )
+    parser.add_argument(
+        "--current-speed-max", type=float, default=0.0,
+        help="per-episode random ocean current magnitude (m/s)",
+    )
+    parser.add_argument(
+        "--sonar-noise-std", type=float, default=0.0,
+        help="Gaussian noise on normalized sonar range channels",
     )
     parser.add_argument(
         "--collision-margin", type=float, default=0.0,
@@ -1235,6 +1245,10 @@ def main():
         )
     if args.collision_margin < 0.0:
         parser.error("collision-margin must be nonnegative")
+    if args.current_speed_max < 0.0:
+        parser.error("current-speed-max must be nonnegative")
+    if not 0.0 <= args.sonar_noise_std < 1.0:
+        parser.error("sonar-noise-std must be in [0, 1)")
     if args.dijkstra_potential_scale <= 0.0:
         parser.error("dijkstra-potential-scale must be positive")
     if args.distance_potential_scale <= 0.0:
@@ -1296,6 +1310,8 @@ def main():
         "uuv_diameter": args.uuv_diameter,
         "goal_radius": args.goal_radius,
         "speed_max": args.target_speed_knots * KNOT_MPS,
+        "current_speed_max": args.current_speed_max,
+        "sonar_noise_std": args.sonar_noise_std,
         "sonar_history_length": args.sonar_history_length,
         "sonar_history_stride": args.sonar_history_stride,
         "sensor_backend": args.sensor_backend,

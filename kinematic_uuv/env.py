@@ -47,7 +47,7 @@ class KinematicUUVEnv(gym.Env):
         terrain_cruise_height=30.0,
         depth_hold_weight=0.2,
         depth_hold_scale=10.0,
-        goal_radius=12.0,
+        goal_radius=8.0,
         planning_bounds=((-100.0, -750.0, 0.0), (1100.0, 750.0, 100.0)),
         dijkstra_resolution=8.0,
         vertical_cost_scale=2.0,
@@ -62,6 +62,8 @@ class KinematicUUVEnv(gym.Env):
         sensor_backend="cpu",
         sensor_device="cuda",
         terminal_timeout=False,
+        current_speed_max=0.0,
+        sonar_noise_std=0.0,
     ):
         super().__init__()
         self.dt = float(dt)
@@ -121,6 +123,9 @@ class KinematicUUVEnv(gym.Env):
             raise ValueError("depth_hold_scale must be positive")
 
         self.goal_radius = float(goal_radius)
+        self.current_speed_max = max(0.0, float(current_speed_max))
+        self.sonar_noise_std = max(0.0, float(sonar_noise_std))
+        self.current = np.zeros(3, dtype=float)
         self.planning_bounds = (
             np.asarray(planning_bounds[0], dtype=float),
             np.asarray(planning_bounds[1], dtype=float),
@@ -337,7 +342,9 @@ class KinematicUUVEnv(gym.Env):
             [0.0, 0.0, start_z], dtype=float
         )
         upper = self.planning_bounds[1]
-        for _attempt in range(50):
+        best_goal = None
+        best_height = float("inf")
+        for _attempt in range(200):
             distance = float(self.np_random.uniform(
                 *self.goal_distance_range
             ))
@@ -356,7 +363,25 @@ class KinematicUUVEnv(gym.Env):
                 self.goal = np.array([
                     goal_xy[0], goal_xy[1], start_z
                 ], dtype=float)
+                self.current = self.current_speed_max * np.array([
+                    self.np_random.uniform(-1.0, 1.0),
+                    self.np_random.uniform(-1.0, 1.0),
+                    self.np_random.uniform(-0.3, 0.3),
+                ])
                 return
+            if goal_height < best_height and goal_height < start_z:
+                best_height = goal_height
+                best_goal = np.array([
+                    goal_xy[0], goal_xy[1], start_z
+                ], dtype=float)
+        if best_goal is not None:
+            self.goal = best_goal
+            self.current = self.current_speed_max * np.array([
+                self.np_random.uniform(-1.0, 1.0),
+                self.np_random.uniform(-1.0, 1.0),
+                self.np_random.uniform(-0.3, 0.3),
+            ])
+            return
         raise RuntimeError("failed to generate a valid seabed scene")
 
     def _build_cost_field(self):
@@ -522,6 +547,12 @@ class KinematicUUVEnv(gym.Env):
             self.state["yaw"],
         ])
         sonar = self.sonar.observe(eta, self.terrain)
+        if self.sonar_noise_std > 0.0:
+            sonar = sonar.copy()
+            noise = self.np_random.normal(
+                0.0, self.sonar_noise_std, size=sonar[0::2].shape
+            )
+            sonar[0::2] = np.clip(sonar[0::2] + noise, 0.0, 1.0)
         if self.sonar_history_length > 0:
             self._sonar_history.append(sonar.copy())
             frames = list(self._sonar_history)
@@ -584,7 +615,10 @@ class KinematicUUVEnv(gym.Env):
         self.steps = 0
         self._sonar_history.clear()
         for _attempt in range(10):
-            self._sample_scene()
+            try:
+                self._sample_scene()
+            except RuntimeError:
+                continue
             self.depth_reference = float(self.state["position"][2])
             if self.use_dijkstra:
                 self._build_cost_field()
@@ -695,7 +729,7 @@ class KinematicUUVEnv(gym.Env):
             cos_pitch * np.sin(self.state["yaw"]),
             -np.sin(self.state["pitch"]),
         ])
-        self.state["position"] += displacement
+        self.state["position"] += displacement + self.current * self.dt
         self.steps += 1
 
         position = self.state["position"]
