@@ -181,6 +181,257 @@ class GpuBatchEnvironmentTests(unittest.TestCase):
             single.close()
             batch.close()
 
+    def test_progress_reward_is_bounded_and_ignores_fixed_speed_penalties(self):
+        speed = 30.0 * KNOT_MPS
+        common = dict(
+            terrain_stage=0,
+            terrain_base_height_range=(3.0, 3.0),
+            terrain_roughness_scale=0.0,
+            terrain_follow_height=90.0,
+            goal_depth_offset=0.0,
+            goal_radius=15.0,
+            speed_max=50.0 * KNOT_MPS,
+            use_dijkstra=False,
+            build_teacher_path=False,
+            reward_mode="progress",
+            reached_bonus=20.0,
+            timeout_penalty=20.0,
+            pitch_control_enabled=False,
+            actuator_noise_std=0.0,
+            sonar_history_length=0,
+            nav_noise_scale=0.0,
+            current_speed_max=0.0,
+        )
+
+        def make_env(speed_control, terminal_brake_weight):
+            kwargs = dict(
+                common,
+                speed_control_enabled=speed_control,
+                terminal_brake_weight=terminal_brake_weight,
+            )
+            env = GpuTerrainVectorEnv(
+                1,
+                10,
+                (speed, speed),
+                tensor_device="cpu",
+                seed=7,
+                env_kwargs=kwargs,
+            )
+            self.addCleanup(env.close)
+            env.seed(7)
+            env.reset()
+            z = float(env.states[0, 2])
+            env.states[0, :3] = torch.tensor([0.0, 0.0, z])
+            env.states[0, 3] = speed
+            env.states[0, 4:] = 0.0
+            env.filtered_actions.zero_()
+            env.episode_lengths[:] = 0
+            env.goals[0] = torch.tensor([30.0, 0.0, z])
+            return env
+
+        progress = make_env(False, 1.0)
+        _, rewards, dones, infos = progress.step(
+            np.zeros((1, 3), dtype=np.float32)
+        )
+        self.assertFalse(dones[0])
+        self.assertFalse(infos[0]["timeout"])
+        # One straight step of v*dt toward the goal is exactly +1.
+        self.assertAlmostEqual(float(rewards[0]), 1.0, places=5)
+
+        # In Euclidean mode, fixed-speed stages cannot brake, so terminal
+        # braking weights must not alter their reward.
+        fixed_without_brake = make_env(False, 0.0)
+        fixed_with_brake = make_env(False, 1.0)
+        for env in (fixed_without_brake, fixed_with_brake):
+            env.reward_mode = "euclidean"
+        _, r0, _, _ = fixed_without_brake.step(
+            np.zeros((1, 3), dtype=np.float32)
+        )
+        _, r1, _, _ = fixed_with_brake.step(
+            np.zeros((1, 3), dtype=np.float32)
+        )
+        self.assertAlmostEqual(float(r0[0]), float(r1[0]), places=6)
+
+        # When speed control is enabled, the same braking penalty applies.
+        speed_without_brake = make_env(True, 0.0)
+        speed_with_brake = make_env(True, 1.0)
+        for env in (speed_without_brake, speed_with_brake):
+            env.reward_mode = "euclidean"
+        _, s0, _, _ = speed_without_brake.step(
+            np.zeros((1, 3), dtype=np.float32)
+        )
+        _, s1, _, _ = speed_with_brake.step(
+            np.zeros((1, 3), dtype=np.float32)
+        )
+        self.assertAlmostEqual(float(s0[0] - s1[0]), 0.02, places=5)
+
+    def test_progress_reward_matches_single_environment(self):
+        speed = 30.0 * KNOT_MPS
+        common = dict(
+            terrain_stage=0,
+            terrain_base_height_range=(3.0, 3.0),
+            terrain_roughness_scale=0.0,
+            terrain_follow_height=90.0,
+            goal_depth_offset=0.0,
+            goal_radius=15.0,
+            speed_max=50.0 * KNOT_MPS,
+            use_dijkstra=False,
+            build_teacher_path=False,
+            reward_mode="progress",
+            reached_bonus=20.0,
+            timeout_penalty=20.0,
+            speed_control_enabled=False,
+            pitch_control_enabled=False,
+            actuator_noise_std=0.0,
+            sonar_history_length=0,
+            nav_noise_scale=0.0,
+            current_speed_max=0.0,
+        )
+        single = KinematicUUVEnv(
+            max_steps=10,
+            cruise_speed_range=(speed, speed),
+            **common,
+        )
+        self.addCleanup(single.close)
+        batch = GpuTerrainVectorEnv(
+            1,
+            10,
+            (speed, speed),
+            tensor_device="cpu",
+            seed=17,
+            env_kwargs=common,
+        )
+        self.addCleanup(batch.close)
+        batch.seed(17)
+        batch.reset()
+        z = float(batch.states[0, 2])
+        batch.states[0, :3] = torch.tensor([0.0, 0.0, z])
+        batch.goals[0] = torch.tensor([30.0, 0.0, z])
+        single.reset(seed=17)
+        single.terrain = batch.terrain_objects[0]
+        single.goal = batch.goals[0].numpy().copy()
+        single.depth_reference = float(batch.depth_references[0])
+        single.cruise_speed = float(batch.cruise_speed)
+        single.state = {
+            "position": batch.states[0, :3].numpy().copy(),
+            "yaw": float(batch.states[0, 5]),
+            "pitch": float(batch.states[0, 6]),
+            "speed": float(batch.states[0, 3]),
+            "yaw_rate": float(batch.states[0, 4]),
+            "pitch_rate": float(batch.states[0, 7]),
+        }
+        single.steps = 0
+        single.filtered_action = np.zeros(3, dtype=float)
+        single._sonar_history.clear()
+        single.sonar.set_scene(single.terrain)
+        _, single_reward, _, _, _ = single.step(
+            np.zeros(3, dtype=np.float32)
+        )
+        _, rewards, _, _ = batch.step(np.zeros((1, 3), dtype=np.float32))
+        self.assertAlmostEqual(
+            float(rewards[0]), float(single_reward), places=5
+        )
+
+    def test_sonar_dropout_holds_previous_frame_without_temporal_history(self):
+        speed = 30.0 * KNOT_MPS
+        common = dict(
+            use_dijkstra=False,
+            build_teacher_path=False,
+            terrain_stage=0,
+            terrain_base_height_range=(3.0, 3.0),
+            terrain_roughness_scale=0.0,
+            terrain_follow_height=90.0,
+            goal_depth_offset=0.0,
+            goal_distance_range=(200.0, 400.0),
+            speed_control_enabled=False,
+            pitch_control_enabled=False,
+            sonar_history_length=0,
+            sonar_dropout=0.0,
+            sonar_noise_std=0.0,
+            nav_noise_scale=0.0,
+            current_speed_max=0.0,
+            actuator_noise_std=0.0,
+        )
+        env = GpuTerrainVectorEnv(
+            1,
+            10,
+            (speed, speed),
+            tensor_device="cpu",
+            seed=5,
+            env_kwargs=common,
+        )
+        self.addCleanup(env.close)
+        obs0 = env.reset()
+        # Move the seabed to force a different sonar return, then take one
+        # ordinary step so the previous-frame buffer should update.
+        env.height_values.fill_(30.0)
+        obs1, _, _, _ = env.step(np.zeros((1, 3), dtype=np.float32))
+        self.assertFalse(np.allclose(
+            obs1["sonar"], obs0["sonar"]
+        ))
+        # With dropout=100% the next observation must reuse the frame from
+        # the immediately preceding step, not the episode-reset frame.
+        env.height_values.fill_(60.0)
+        env.sonar_dropout = 1.0
+        obs2, _, _, _ = env.step(np.zeros((1, 3), dtype=np.float32))
+        np.testing.assert_allclose(obs2["sonar"], obs1["sonar"])
+
+    def test_progress_reward_penalizes_low_clearance(self):
+        speed = 30.0 * KNOT_MPS
+        common = dict(
+            use_dijkstra=False,
+            build_teacher_path=False,
+            terrain_stage=0,
+            terrain_base_height_range=(3.0, 3.0),
+            terrain_roughness_scale=0.0,
+            terrain_follow_height=90.0,
+            goal_depth_offset=0.0,
+            goal_radius=15.0,
+            speed_max=50.0 * KNOT_MPS,
+            reward_mode="progress",
+            progress_safety_distance=50.0,
+            reached_bonus=20.0,
+            timeout_penalty=20.0,
+            speed_control_enabled=False,
+            pitch_control_enabled=False,
+            actuator_noise_std=0.0,
+            sonar_noise_std=0.0,
+            nav_noise_scale=0.0,
+            current_speed_max=0.0,
+            sonar_history_length=0,
+        )
+
+        def run_step(weight):
+            env = GpuTerrainVectorEnv(
+                1, 10, (speed, speed), tensor_device="cpu",
+                seed=11, env_kwargs=dict(
+                    common, progress_safety_weight=weight
+                ),
+            )
+            self.addCleanup(env.close)
+            env.seed(11)
+            env.reset()
+            z = float(env.states[0, 2])
+            env.states[0, :3] = torch.tensor([0.0, 0.0, z])
+            env.goals[0] = torch.tensor([30.0, 0.0, z])
+            env.height_values.fill_(55.0)
+            env.episode_lengths[:] = 0
+            _, rewards, dones, infos = env.step(
+                np.zeros((1, 3), dtype=np.float32)
+            )
+            self.assertFalse(dones[0])
+            return float(rewards[0]), float(infos[0]["clearance_m"])
+
+        reward_clean, _ = run_step(0.0)
+        reward_safe, clearance = run_step(0.5)
+        fraction = np.clip((50.0 - clearance) / 50.0, 0.0, 1.0)
+        self.assertGreater(fraction, 0.1)
+        self.assertAlmostEqual(
+            reward_clean - reward_safe,
+            0.5 * float(fraction),
+            places=5,
+        )
+
 
 if __name__ == "__main__":
     unittest.main()

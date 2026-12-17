@@ -30,8 +30,9 @@ def benchmark_backend(backend, sensor_device, steps, warmup, seed,
         for _ in range(warmup):
             observation, _, terminated, truncated, _ = env.step(
                 teacher_action(
-                    observation,
+                    env.teacher_observation(),
                     env.teacher_path_observation(),
+                    sonar_range_max=env.sonar_range_max,
                 )
             )
             if terminated or truncated:
@@ -44,8 +45,9 @@ def benchmark_backend(backend, sensor_device, steps, warmup, seed,
         for _ in range(steps):
             observation, _, terminated, truncated, _ = env.step(
                 teacher_action(
-                    observation,
+                    env.teacher_observation(),
                     env.teacher_path_observation(),
+                    sonar_range_max=env.sonar_range_max,
                 )
             )
             completed += 1

@@ -27,49 +27,120 @@ def _load_config(model_path):
 
 def _environment_kwargs(config, episode_steps):
     bounds = config.get("planning_bounds_m")
+    train_args = config.get("training_args", {})
+
+    def _scalar(flat_key, arg_key, default):
+        if flat_key in config:
+            return config[flat_key]
+        return train_args.get(arg_key, default)
+
+    def _range(flat_key, min_key, max_key, default):
+        if flat_key in config:
+            return tuple(config[flat_key])
+        return (
+            train_args.get(min_key, default[0]),
+            train_args.get(max_key, default[1]),
+        )
+
     kwargs = dict(
-        terrain_resolution=config.get("terrain_resolution_m", 20.0),
+        terrain_resolution=config.get("terrain_resolution_m", 10.0),
         terrain_peak_count_range=tuple(
-            config.get("terrain_peak_count_range", [18, 30])
+            config.get("terrain_peak_count_range", [60, 90])
         ),
         terrain_base_height_range=tuple(
-            config.get("terrain_base_height_range_m", [1.0, 7.0])
+            config.get("terrain_base_height_range_m", [2.0, 15.0])
         ),
-        terrain_max_height=config.get("terrain_max_height_m", 62.0),
-        terrain_safety_margin=config.get("terrain_safety_margin_m", 8.0),
+        terrain_max_height=config.get("terrain_max_height_m", 280.0),
+        terrain_safety_margin=config.get("terrain_safety_margin_m", 20.0),
         terrain_goal_clearance=config.get(
-            "terrain_goal_clearance_m", 12.0
+            "terrain_goal_clearance_m", 40.0
         ),
         terrain_cruise_height=config.get(
-            "terrain_cruise_height_m", 30.0
+            "terrain_cruise_height_m", 60.0
+        ),
+        terrain_follow_height=config.get(
+            "terrain_follow_height_m", 0.0
+        ),
+        planner_mode=config.get("planner_mode", "hybrid"),
+        terrain_peak_sigma_range=_range(
+            "terrain_peak_sigma_range",
+            "terrain_peak_sigma_min",
+            "terrain_peak_sigma_max",
+            (30.0, 120.0),
+        ),
+        terrain_peak_amplitude_range=_range(
+            "terrain_peak_amplitude_range",
+            "terrain_peak_amplitude_min",
+            "terrain_peak_amplitude_max",
+            (0.45, 1.0),
+        ),
+        terrain_roughness_scale=_scalar(
+            "terrain_roughness_scale", "terrain_roughness_scale", 3.2
+        ),
+        goal_depth_offset=_scalar(
+            "goal_depth_offset_m", "goal_depth_offset", 40.0
+        ),
+        current_speed_max=_scalar(
+            "current_speed_max_mps", "current_speed_max", 2.8
+        ),
+        sonar_noise_std=_scalar(
+            "sonar_noise_std", "sonar_noise_std", 0.055
+        ),
+        sonar_range_max=_scalar(
+            "sonar_range_max_m", "sonar_range_max", 300.0
+        ),
+        use_privileged=config.get("use_privileged", False),
+        actuator_tau=_scalar("actuator_tau_s", "actuator_tau", 0.45),
+        actuator_noise_std=_scalar(
+            "actuator_noise_std", "actuator_noise_std", 0.018
+        ),
+        nav_noise_scale=_scalar(
+            "nav_noise_scale", "nav_noise_scale", 1.75
+        ),
+        sonar_dropout=_scalar(
+            "sonar_dropout", "sonar_dropout", 0.18
+        ),
+        collision_penalty=_scalar(
+            "collision_penalty", "collision_penalty", 200.0
+        ),
+        timeout_penalty=_scalar(
+            "timeout_penalty", "timeout_penalty", 150.0
         ),
         depth_hold_weight=config.get("depth_hold_weight", 0.2),
-        depth_hold_scale=config.get("depth_hold_scale_m", 10.0),
+        depth_hold_scale=config.get("depth_hold_scale_m", 30.0),
         dt=config.get("dt", 0.1),
         max_steps=episode_steps,
         terminal_timeout=config.get("terminal_timeout", False),
         speed_min=config.get("speed_min_mps", 1.0),
-        speed_max=config.get("speed_max_mps", 50.0 * KNOT_MPS),
+        speed_max=config.get("speed_max_mps", 70.0 * KNOT_MPS),
         cruise_speed_range=tuple(config.get(
             "cruise_speed_range_mps", [5.0 * KNOT_MPS, 50.0 * KNOT_MPS]
         )),
         max_accel=config.get("max_accel_mps2", 2.5),
         max_decel=config.get("max_decel_mps2", 3.0),
-        max_yaw_rate=config.get("max_yaw_rate_rad_s", 0.8),
-        max_yaw_accel=config.get("max_yaw_accel_rad_s2", 1.0),
-        max_lat_accel=config.get("max_lat_accel_mps2", 4.0),
+        max_yaw_rate=config.get("max_yaw_rate_rad_s", 1.2),
+        max_yaw_accel=config.get("max_yaw_accel_rad_s2", 1.2),
+        max_lat_accel=config.get("max_lat_accel_mps2", 20.0),
         min_turn_radius=config.get("min_turn_radius_m", 25.0),
         max_pitch_rate=config.get("max_pitch_rate_rad_s", 0.20),
         max_pitch=config.get("max_pitch_rad", 0.35),
-        uuv_length=config.get("uuv_length_m", 2.0),
-        uuv_diameter=config.get("uuv_diameter_m", 0.32),
-        goal_radius=config.get("goal_radius_m", 5.0),
+        uuv_length=config.get("uuv_length_m", 34.69),
+        uuv_diameter=config.get("uuv_diameter_m", 2.98),
+        uuv_displacement=config.get("uuv_displacement_m3", 209.0),
+        goal_radius=config.get("goal_radius_m", 15.0),
+        terminal_speed_weight=config.get("terminal_speed_weight", 1.0),
+        terminal_alignment_weight=config.get(
+            "terminal_alignment_weight", 0.4
+        ),
+        terminal_potential_scale=config.get(
+            "terminal_potential_scale", 40.0
+        ),
         sensor_backend=config.get("sensor_backend", "cpu"),
         sensor_device=config.get("sensor_device", "cuda"),
         goal_distance_range=tuple(config.get(
-            "goal_distance_range_m", [650.0, 900.0]
+            "goal_distance_range_m", [2200.0, 3400.0]
         )),
-        dijkstra_resolution=config.get("dijkstra_resolution_m", 8.0),
+        dijkstra_resolution=config.get("dijkstra_resolution_m", 20.0),
         use_dijkstra=config.get(
             "ppo_uses_dijkstra", config.get("use_dijkstra", False)
         ),
@@ -82,8 +153,9 @@ def _environment_kwargs(config, episode_steps):
             "distance_potential_scale", 250.0
         ),
         reward_gamma=config.get("gamma", 0.999),
-        sonar_history_length=config.get("sonar_history_length", 8),
-        sonar_history_stride=config.get("sonar_history_stride", 4),
+        sonar_pool_size=config.get("sonar_pool_size", 0),
+        sonar_history_length=config.get("sonar_history_length", 0),
+        sonar_history_stride=config.get("sonar_history_stride", 1),
     )
     if bounds is not None:
         kwargs["planning_bounds"] = (bounds[0], bounds[1])
@@ -334,7 +406,7 @@ def main():
         type=Path,
         default=Path("output_model/terrain_eval"),
     )
-    parser.add_argument("--episode-steps", type=int, default=800)
+    parser.add_argument("--episode-steps", type=int, default=1500)
     parser.add_argument("--episodes-per-speed", type=int, default=100)
     parser.add_argument("--speeds-knots", type=float, nargs="+",
                         default=[50.0])
@@ -345,6 +417,10 @@ def main():
         default=True,
     )
     parser.add_argument("--depth-tolerance", type=float, default=5.0)
+    parser.add_argument(
+        "--hybrid-terminal-distance", type=float, default=0.0,
+        help="if >0, switch from PPO to a terminal PID inside this distance",
+    )
     parser.add_argument("--device", default="cuda")
     args = parser.parse_args()
     if args.episodes_per_speed <= 0 or args.episode_steps <= 0:
@@ -358,15 +434,43 @@ def main():
     device = resolve_device(args.device)
     configure_torch(device)
     env = _make_env(config, args.episode_steps)
+    def _spaces_compatible(source, target):
+        if source == target:
+            return True
+        if not (hasattr(source, "spaces") and hasattr(target, "spaces")):
+            return False
+        return (
+            set(target.spaces) - set(source.spaces) == {"privileged"}
+            and all(
+                source.spaces[key] == target.spaces[key]
+                for key in source.spaces
+            )
+        )
+
     model = load_ppo(str(args.model), device=str(device))
-    if model.observation_space != env.observation_space:
+    if not _spaces_compatible(model.observation_space, env.observation_space):
         raise ValueError("model observation space differs from environment")
+    if args.hybrid_terminal_distance > 0.0:
+        from training.hybrid_policy import HybridModel
+        model = HybridModel(
+            model,
+            terminal_distance=args.hybrid_terminal_distance,
+            goal_radius=env.goal_radius,
+            max_decel=env.max_decel,
+        )
     baseline = None
     if args.baseline_model is not None:
         baseline = load_ppo(str(args.baseline_model), device=str(device))
-        if (baseline.observation_space != env.observation_space
+        if (not _spaces_compatible(
+                baseline.observation_space, env.observation_space)
                 or baseline.action_space != env.action_space):
             raise ValueError("baseline observation or action space differs from environment")
+        if baseline.observation_space != env.observation_space:
+            # Actor-only checkpoints predate the privileged critic field.
+            # SB3's obs_to_tensor still validates every env key, so expose the
+            # wider space on the loader without feeding it to the actor.
+            baseline.observation_space = env.observation_space
+            baseline.policy.observation_space = env.observation_space
     args.output.mkdir(parents=True, exist_ok=True)
     csv_dir = args.output / "csv"
     csv_dir.mkdir(parents=True, exist_ok=True)

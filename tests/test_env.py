@@ -8,8 +8,9 @@ from kinematic_uuv.teacher import teacher_action
 
 def _teacher_action(env, observation):
     return teacher_action(
-        observation,
+        env.teacher_observation(),
         path=env.teacher_path_observation(),
+        sonar_range_max=env.sonar_range_max,
     )
 
 
@@ -23,14 +24,12 @@ class KinematicEnvTests(unittest.TestCase):
             self.assertEqual(observation["motion"].shape, (8,))
             self.assertNotIn("path", observation)
             self.assertIsNotNone(env.terrain)
-            self.assertAlmostEqual(env.uuv_length, 2.0)
-            self.assertAlmostEqual(env.uuv_diameter, 0.32)
-            self.assertAlmostEqual(env.uuv_radius, 0.16)
+            self.assertAlmostEqual(env.uuv_length, 34.69)
+            self.assertAlmostEqual(env.uuv_diameter, 2.98)
+            self.assertAlmostEqual(env.uuv_radius, 1.49)
+            self.assertAlmostEqual(env.uuv_displacement, 209.0)
             self.assertAlmostEqual(
-                float(observation["motion"][7]), 0.0
-            )
-            self.assertAlmostEqual(
-                float(env.goal[2]), float(env.state["position"][2])
+                float(env.goal[2]), float(env.depth_reference)
             )
             self.assertGreater(
                 env.terrain.clearance(env.state["position"]), 0.0
@@ -40,18 +39,18 @@ class KinematicEnvTests(unittest.TestCase):
             env.close()
 
     def test_goal_distance_and_depth_reference(self):
-        env = KinematicUUVEnv(max_steps=20)
+        env = KinematicUUVEnv(max_steps=20, use_dijkstra=False)
         try:
             for seed in range(50):
                 observation, _ = env.reset(seed=seed)
                 horizontal_distance = float(np.linalg.norm(
                     env.goal[:2] - env.state["position"][:2]
                 ))
-                self.assertGreaterEqual(horizontal_distance, 650.0)
-                self.assertLessEqual(horizontal_distance, 900.0)
+                self.assertGreaterEqual(horizontal_distance, 1200.0)
+                self.assertLessEqual(horizontal_distance, 2200.0)
                 self.assertAlmostEqual(
                     env.depth_reference,
-                    float(env.state["position"][2]),
+                    float(env.goal[2]),
                 )
                 self.assertAlmostEqual(
                     float(env.goal[2]),
@@ -131,6 +130,7 @@ class KinematicEnvTests(unittest.TestCase):
             use_dijkstra=False,
             depth_hold_weight=0.2,
             depth_hold_scale=10.0,
+            goal_depth_offset=0.0,
         )
         try:
             observation, _ = env.reset(seed=0)
@@ -275,6 +275,30 @@ class KinematicEnvTests(unittest.TestCase):
             self.assertTrue(hit)
             self.assertLess(clearance, 0.0)
             self.assertGreater(env.state["position"][2], 0.0)
+        finally:
+            env.close()
+
+    def test_sonar_dropout_keeps_last_frame_without_history(self):
+        env = KinematicUUVEnv(
+            max_steps=4,
+            use_dijkstra=False,
+            sonar_history_length=0,
+            sonar_dropout=0.0,
+            sonar_pool_size=12,
+        )
+        try:
+            env.reset(seed=0)
+            initial = env._sonar_history[-1].copy()
+            env.state["position"] = np.array([0.0, 0.0, 40.0])
+            env.state["pitch"] = 0.25
+            env._observe()
+            previous = env._sonar_history[-1].copy()
+            self.assertFalse(np.allclose(previous, initial))
+            env.sonar_dropout = 1.0
+            env.state["position"] = np.array([0.0, 0.0, 100.0])
+            env.state["pitch"] = -0.25
+            observation = env._observe()
+            np.testing.assert_allclose(observation["sonar"], previous)
         finally:
             env.close()
 

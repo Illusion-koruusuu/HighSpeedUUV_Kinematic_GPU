@@ -3,7 +3,7 @@ import unittest
 import numpy as np
 import torch
 from stable_baselines3 import PPO
-from stable_baselines3.common.distributions import SquashedDiagGaussianDistribution
+from stable_baselines3.common.distributions import DiagGaussianDistribution
 
 from kinematic_uuv.env import KinematicUUVEnv
 from kinematic_uuv.policy import BoundedActorCriticPolicy, SonarCNNFeaturesExtractor
@@ -12,14 +12,14 @@ from training.train import _policy_action_mse
 
 class PolicyTests(unittest.TestCase):
     def test_bounded_policy_outputs_valid_actions(self):
-        env = KinematicUUVEnv(max_steps=4)
+        env = KinematicUUVEnv(max_steps=4, sonar_pool_size=12)
         try:
             model = PPO(
                 BoundedActorCriticPolicy, env, n_steps=8, batch_size=8,
                 policy_kwargs={"features_extractor_class": SonarCNNFeaturesExtractor},
             )
             self.assertIsInstance(
-                model.policy.action_dist, SquashedDiagGaussianDistribution
+                model.policy.action_dist, DiagGaussianDistribution
             )
             observation, _ = env.reset(seed=0)
             action, _ = model.predict(observation, deterministic=False)
@@ -33,6 +33,7 @@ class PolicyTests(unittest.TestCase):
             max_steps=4,
             sonar_history_length=3,
             use_dijkstra=False,
+            sonar_pool_size=12,
         )
         try:
             model = PPO(
@@ -92,6 +93,7 @@ class PolicyTests(unittest.TestCase):
             max_steps=4,
             sonar_history_length=3,
             use_dijkstra=False,
+            sonar_pool_size=12,
         )
         try:
             model = PPO(
@@ -117,6 +119,7 @@ class PolicyTests(unittest.TestCase):
             max_steps=4,
             sonar_history_length=3,
             use_dijkstra=False,
+            sonar_pool_size=12,
         )
         try:
             model = PPO(
@@ -139,7 +142,8 @@ class PolicyTests(unittest.TestCase):
             )
             self.assertEqual(tuple(values.shape), (1, 1))
             self.assertEqual(tuple(log_prob.shape), (1,))
-            self.assertIsNone(entropy)
+            self.assertIsNotNone(entropy)
+            self.assertTrue(torch.isfinite(entropy).all())
             self.assertTrue(torch.isfinite(log_prob).all())
             self.assertAlmostEqual(
                 float(model.policy._last_bc_anchor_loss),
@@ -153,6 +157,7 @@ class PolicyTests(unittest.TestCase):
         env = KinematicUUVEnv(
             max_steps=4,
             sonar_history_length=3,
+            sonar_pool_size=12,
         )
         try:
             model = PPO(

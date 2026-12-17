@@ -9,6 +9,7 @@ from gymnasium import spaces
 from .dijkstra import build_cost_field, interpolate_cost
 from .sensors import SonarArray, TorchSonarArray
 from .terrain import SeabedTerrain
+from .terrain_curriculum import sample_curriculum_terrain
 
 
 KNOT_MPS = 0.5144444444
@@ -22,7 +23,7 @@ class KinematicUUVEnv(gym.Env):
     def __init__(
         self,
         dt=0.1,
-        max_steps=800,
+        max_steps=1500,
         speed_min=1.0,
         speed_max=50.0 * KNOT_MPS,
         cruise_speed_range=(5.0 * KNOT_MPS, 50.0 * KNOT_MPS),
@@ -35,35 +36,75 @@ class KinematicUUVEnv(gym.Env):
         min_turn_radius=20.0,
         max_pitch_rate=0.20,
         max_pitch=0.35,
-        uuv_length=2.0,
-        uuv_diameter=0.32,
-        goal_distance_range=(650.0, 900.0),
-        terrain_resolution=20.0,
-        terrain_peak_count_range=(18, 30),
-        terrain_base_height_range=(1.0, 7.0),
-        terrain_max_height=62.0,
-        terrain_safety_margin=8.0,
-        terrain_goal_clearance=12.0,
-        terrain_cruise_height=30.0,
+        pitch_control_enabled=True,
+        speed_control_enabled=True,
+        # Large AUV from 水动力系数综合版本-给控制-2023.12.21.docx:
+        # displacement 209 m^3, length 34.69 m, beam/height 2.98 m.
+        uuv_length=34.69,
+        uuv_diameter=2.98,
+        uuv_displacement=209.0,
+        goal_distance_range=(2200.0, 3400.0),
+        terrain_resolution=10.0,
+        terrain_peak_count_range=(60, 90),
+        terrain_base_height_range=(2.0, 15.0),
+        terrain_max_height=280.0,
+        terrain_safety_margin=20.0,
+        terrain_goal_clearance=40.0,
+        terrain_cruise_height=60.0,
+        terrain_follow_height=0.0,
+        terrain_stage=0,
+        terrain_peak_sigma_range=(30.0, 120.0),
+        terrain_peak_amplitude_range=(0.45, 1.0),
+        terrain_roughness_scale=3.2,
+        terrain_corridor=True,
+        terrain_corridor_ridge_count=4,
+        terrain_corridor_ridge_height=150.0,
+        terrain_corridor_gap_width=100.0,
+        terrain_corridor_wall_height=120.0,
+        terrain_corridor_half_width=260.0,
+        goal_depth_offset=0.0,
         depth_hold_weight=0.2,
-        depth_hold_scale=10.0,
-        goal_radius=8.0,
-        planning_bounds=((-100.0, -750.0, 0.0), (1100.0, 750.0, 100.0)),
-        dijkstra_resolution=8.0,
+        depth_hold_scale=30.0,
+        goal_radius=15.0,
+        reached_bonus=100.0,
+        terminal_speed_weight=1.0,
+        terminal_alignment_weight=0.4,
+        terminal_potential_scale=40.0,
+        terminal_brake_weight=1.0,
+        terminal_slow_weight=0.3,
+        terminal_pitch_alignment_weight=0.2,
+        planning_bounds=((-500.0, -2500.0, 0.0), (4000.0, 2500.0, 300.0)),
+        dijkstra_resolution=20.0,
         vertical_cost_scale=2.0,
         use_dijkstra=True,
         build_teacher_path=True,
+        planner_mode="dijkstra",
+        teacher_mode="local_nmpc",
         reward_mode="euclidean",
         dijkstra_potential_scale=100.0,
         distance_potential_scale=250.0,
+        yaw_alignment_weight=0.0,
         reward_gamma=0.999,
+        progress_safety_weight=0.0,
+        progress_safety_distance=50.0,
         sonar_history_length=0,
         sonar_history_stride=1,
+        sonar_pool_size=0,
+        current_tau=20.0,
+        current_noise_std=0.2,
         sensor_backend="cpu",
         sensor_device="cuda",
         terminal_timeout=False,
-        current_speed_max=0.0,
-        sonar_noise_std=0.0,
+        current_speed_max=2.8,
+        sonar_noise_std=0.055,
+        sonar_range_max=300.0,
+        use_privileged=False,
+        actuator_tau=0.45,
+        actuator_noise_std=0.018,
+        collision_penalty=200.0,
+        timeout_penalty=150.0,
+        nav_noise_scale=1.75,
+        sonar_dropout=0.18,
     ):
         super().__init__()
         self.dt = float(dt)
@@ -81,11 +122,16 @@ class KinematicUUVEnv(gym.Env):
         self.min_turn_radius = float(min_turn_radius)
         self.max_pitch_rate = float(max_pitch_rate)
         self.max_pitch = float(max_pitch)
+        self.pitch_control_enabled = bool(pitch_control_enabled)
+        self.speed_control_enabled = bool(speed_control_enabled)
         self.uuv_length = float(uuv_length)
         self.uuv_diameter = float(uuv_diameter)
+        self.uuv_displacement = float(uuv_displacement)
         self.uuv_radius = 0.5 * self.uuv_diameter
         if self.uuv_length <= 0.0 or self.uuv_diameter <= 0.0:
             raise ValueError("UUV length and diameter must be positive")
+        if self.uuv_displacement <= 0.0:
+            raise ValueError("UUV displacement must be positive")
         self.goal_distance_range = tuple(
             float(v) for v in goal_distance_range
         )
@@ -101,6 +147,22 @@ class KinematicUUVEnv(gym.Env):
         self.terrain_safety_margin = float(terrain_safety_margin)
         self.terrain_goal_clearance = float(terrain_goal_clearance)
         self.terrain_cruise_height = float(terrain_cruise_height)
+        self.terrain_follow_height = max(0.0, float(terrain_follow_height))
+        self.terrain_stage = int(terrain_stage)
+        self.terrain_peak_sigma_range = tuple(
+            float(v) for v in terrain_peak_sigma_range
+        )
+        self.terrain_peak_amplitude_range = tuple(
+            float(v) for v in terrain_peak_amplitude_range
+        )
+        self.terrain_roughness_scale = float(terrain_roughness_scale)
+        self.terrain_corridor = bool(terrain_corridor)
+        self.terrain_corridor_ridge_count = int(terrain_corridor_ridge_count)
+        self.terrain_corridor_ridge_height = float(terrain_corridor_ridge_height)
+        self.terrain_corridor_gap_width = float(terrain_corridor_gap_width)
+        self.terrain_corridor_wall_height = float(terrain_corridor_wall_height)
+        self.terrain_corridor_half_width = float(terrain_corridor_half_width)
+        self.goal_depth_offset = max(0.0, float(goal_depth_offset))
         self.depth_hold_weight = float(depth_hold_weight)
         self.depth_hold_scale = float(depth_hold_scale)
         if self.terrain_resolution <= 0.0:
@@ -123,9 +185,33 @@ class KinematicUUVEnv(gym.Env):
             raise ValueError("depth_hold_scale must be positive")
 
         self.goal_radius = float(goal_radius)
+        self.reached_bonus = float(reached_bonus)
+        self.terminal_speed_weight = float(terminal_speed_weight)
+        self.terminal_alignment_weight = float(terminal_alignment_weight)
+        self.terminal_potential_scale = float(terminal_potential_scale)
+        self.terminal_brake_weight = float(terminal_brake_weight)
+        self.terminal_slow_weight = float(terminal_slow_weight)
+        self.terminal_pitch_alignment_weight = float(
+            terminal_pitch_alignment_weight
+        )
+        if self.terminal_potential_scale <= 0.0:
+            raise ValueError("terminal_potential_scale must be positive")
+        if self.reached_bonus < 0.0:
+            raise ValueError("reached_bonus must be nonnegative")
         self.current_speed_max = max(0.0, float(current_speed_max))
         self.sonar_noise_std = max(0.0, float(sonar_noise_std))
+        self.sonar_range_max = float(sonar_range_max)
+        if self.sonar_range_max <= 1.0:
+            raise ValueError("sonar_range_max must exceed 1 m")
+        self.use_privileged = bool(use_privileged)
+        self.actuator_tau = max(0.0, float(actuator_tau))
+        self.actuator_noise_std = max(0.0, float(actuator_noise_std))
+        self.collision_penalty = max(0.0, float(collision_penalty))
+        self.timeout_penalty = max(0.0, float(timeout_penalty))
+        self.nav_noise_scale = max(0.0, float(nav_noise_scale))
+        self.sonar_dropout = min(1.0, max(0.0, float(sonar_dropout)))
         self.current = np.zeros(3, dtype=float)
+        self.filtered_action = np.zeros(3, dtype=float)
         self.planning_bounds = (
             np.asarray(planning_bounds[0], dtype=float),
             np.asarray(planning_bounds[1], dtype=float),
@@ -134,23 +220,37 @@ class KinematicUUVEnv(gym.Env):
         self.vertical_cost_scale = float(vertical_cost_scale)
         self.use_dijkstra = bool(use_dijkstra)
         self.build_teacher_path = bool(build_teacher_path)
+        self.planner_mode = str(planner_mode)
+        self.teacher_mode = str(teacher_mode)
         self.reward_mode = str(reward_mode)
-        if self.reward_mode not in {"dijkstra", "euclidean"}:
-            raise ValueError("reward_mode must be 'dijkstra' or 'euclidean'")
+        if self.reward_mode not in {"dijkstra", "euclidean", "progress"}:
+            raise ValueError(
+                "reward_mode must be 'dijkstra', 'euclidean', or 'progress'"
+            )
         if self.reward_mode == "dijkstra" and not self.use_dijkstra:
             raise ValueError("Dijkstra reward requires use_dijkstra=True")
         self.dijkstra_potential_scale = float(dijkstra_potential_scale)
         if self.dijkstra_potential_scale <= 0.0:
             raise ValueError("dijkstra_potential_scale must be positive")
         self.distance_potential_scale = float(distance_potential_scale)
+        self.yaw_alignment_weight = max(0.0, float(yaw_alignment_weight))
         self.reward_gamma = float(reward_gamma)
+        self.progress_safety_weight = max(
+            0.0, float(progress_safety_weight)
+        )
+        self.progress_safety_distance = float(progress_safety_distance)
         if self.distance_potential_scale <= 0.0:
             raise ValueError("distance_potential_scale must be positive")
         if not 0.0 < self.reward_gamma <= 1.0:
             raise ValueError("reward_gamma must be in (0, 1]")
+        if self.progress_safety_distance <= 0.0:
+            raise ValueError("progress_safety_distance must be positive")
 
         self.sonar_history_length = int(sonar_history_length)
         self.sonar_history_stride = int(sonar_history_stride)
+        self.sonar_pool_size = int(sonar_pool_size)
+        self.current_tau = max(0.1, float(current_tau))
+        self.current_noise_std = max(0.0, float(current_noise_std))
         if self.sonar_history_length < 0:
             raise ValueError("sonar_history_length must be nonnegative")
         if self.sonar_history_stride < 1:
@@ -158,9 +258,12 @@ class KinematicUUVEnv(gym.Env):
         self.sensor_backend = str(sensor_backend)
         self.sensor_device = str(sensor_device)
         if self.sensor_backend == "gpu":
-            self.sonar = TorchSonarArray(device=self.sensor_device)
+            self.sonar = TorchSonarArray(
+                range_max=self.sonar_range_max,
+                device=self.sensor_device,
+            )
         elif self.sensor_backend == "cpu":
-            self.sonar = SonarArray()
+            self.sonar = SonarArray(range_max=self.sonar_range_max)
         else:
             raise ValueError("sensor_backend must be 'cpu' or 'gpu'")
 
@@ -188,6 +291,7 @@ class KinematicUUVEnv(gym.Env):
         self._cost_origin = None
         self._cost_occupancy = None
         self._cached_path = None
+        self._hybrid_path = None
 
         self.action_space = spaces.Box(
             -1.0, 1.0, shape=(3,), dtype=np.float32
@@ -205,7 +309,18 @@ class KinematicUUVEnv(gym.Env):
             "motion": spaces.Box(
                 -np.inf, np.inf, shape=(8,), dtype=np.float32
             ),
+            # Local free-space/gap descriptor computed from the current
+            # (student-noisy) sonar fan only.  It contains no map or path.
+            "sonar_gap": spaces.Box(
+                -1.0, 1.0, shape=(6,), dtype=np.float32
+            ),
         }
+        if self.sonar_pool_size > 0:
+            observation_spaces["sonar_pooled"] = spaces.Box(
+                0.0, 1.0,
+                shape=(self.sonar_pool_size, self.sonar_pool_size),
+                dtype=np.float32,
+            )
         if self.sonar_history_length > 0:
             observation_spaces["sonar_history"] = spaces.Box(
                 0.0,
@@ -215,6 +330,12 @@ class KinematicUUVEnv(gym.Env):
                     *self.sonar.observation_shape,
                 ),
                 dtype=np.float32,
+            )
+        # Privileged training signal for the critic only. The actor branch
+        # never reads this key.  v25-style runs disable it entirely.
+        if self.use_privileged:
+            observation_spaces["privileged"] = spaces.Box(
+                -np.inf, np.inf, shape=(8,), dtype=np.float32
             )
         self.observation_space = spaces.Dict(observation_spaces)
 
@@ -243,7 +364,9 @@ class KinematicUUVEnv(gym.Env):
         ])
 
     def _body_offsets(self):
-        samples = max(2, int(np.ceil(self.uuv_length / 0.20)) + 1)
+        # 0.5 m sampling keeps the 34.69 m hull manageable on the CPU while
+        # remaining fine relative to the 5 m terrain grid.
+        samples = max(2, int(np.ceil(self.uuv_length / 0.50)) + 1)
         return np.linspace(
             -0.5 * self.uuv_length,
             0.5 * self.uuv_length,
@@ -287,7 +410,7 @@ class KinematicUUVEnv(gym.Env):
             _, clearance = self.terrain.segment_clearance(
                 start,
                 end,
-                max_spacing=0.25,
+                max_spacing=0.50,
             )
             minimum = min(minimum, clearance)
         clearance = minimum - self.uuv_radius
@@ -321,67 +444,106 @@ class KinematicUUVEnv(gym.Env):
         else:
             self.cruise_speed = float(self.cruise_speed_override)
 
-        self.terrain = SeabedTerrain.sample(
-            self.np_random,
-            self.planning_bounds,
-            resolution=self.terrain_resolution,
-            peak_count_range=(
-                self.terrain_peak_count_min,
-                self.terrain_peak_count_max,
-            ),
-            base_height_range=self.terrain_base_height_range,
-            max_height=self.terrain_max_height,
-            start_xy=(0.0, 0.0),
+        provisional_distance = float(self.np_random.uniform(
+            *self.goal_distance_range
+        ))
+        provisional_yaw = float(self.np_random.uniform(
+            -np.pi / 4.0, np.pi / 4.0
+        ))
+        provisional_goal_xy = np.array([
+            provisional_distance * np.cos(provisional_yaw),
+            provisional_distance * np.sin(provisional_yaw),
+        ])
+        corridor = (
+            ((0.0, 0.0), provisional_goal_xy)
+            if self.terrain_corridor else None
         )
+        if self.terrain_stage > 0:
+            self.terrain = sample_curriculum_terrain(
+                self.np_random,
+                self.terrain_stage,
+                self.planning_bounds,
+                resolution=self.terrain_resolution,
+                max_height=self.terrain_max_height,
+                start_xy=(0.0, 0.0),
+                goal_xy=provisional_goal_xy,
+                peak_sigma_range=self.terrain_peak_sigma_range,
+                peak_amplitude_range=self.terrain_peak_amplitude_range,
+            )
+        else:
+            self.terrain = SeabedTerrain.sample(
+                self.np_random,
+                self.planning_bounds,
+                resolution=self.terrain_resolution,
+                peak_count_range=(
+                    self.terrain_peak_count_min,
+                    self.terrain_peak_count_max,
+                ),
+                base_height_range=self.terrain_base_height_range,
+                max_height=self.terrain_max_height,
+                start_xy=(0.0, 0.0),
+                peak_sigma_range=self.terrain_peak_sigma_range,
+                peak_amplitude_range=self.terrain_peak_amplitude_range,
+                roughness_scale=self.terrain_roughness_scale,
+                corridor=corridor,
+                corridor_ridge_count=self.terrain_corridor_ridge_count,
+                corridor_ridge_height=self.terrain_corridor_ridge_height,
+                corridor_gap_width=self.terrain_corridor_gap_width,
+                corridor_wall_height=self.terrain_corridor_wall_height,
+                corridor_half_width=self.terrain_corridor_half_width,
+            )
         start_height = float(self.terrain.height(0.0, 0.0))
-        start_z = max(
-            self.terrain_cruise_height,
-            start_height + self.terrain_goal_clearance,
-        )
+        if self.terrain_follow_height > 0.0:
+            start_z = start_height + self.terrain_follow_height
+        else:
+            start_z = max(
+                self.terrain_cruise_height,
+                start_height + self.terrain_goal_clearance,
+            )
         self.state["position"] = np.array(
             [0.0, 0.0, start_z], dtype=float
         )
         upper = self.planning_bounds[1]
-        best_goal = None
-        best_height = float("inf")
+        depth_offset = self.goal_depth_offset
         for _attempt in range(200):
-            distance = float(self.np_random.uniform(
-                *self.goal_distance_range
-            ))
-            yaw = float(self.np_random.uniform(-np.pi / 4.0, np.pi / 4.0))
-            goal_xy = np.array([
-                distance * np.cos(yaw),
-                distance * np.sin(yaw),
-            ])
+            distance = provisional_distance
+            yaw = provisional_yaw
+            goal_xy = provisional_goal_xy
             goal_height = float(self.terrain.height(
                 goal_xy[0], goal_xy[1]
             ))
-            if (
-                goal_height + self.terrain_goal_clearance <= start_z
-                and start_z <= upper[2] - 2.0
-            ):
+            goal_z_min = goal_height + self.terrain_goal_clearance
+            goal_z_max = upper[2] - 2.0
+            if self.terrain_follow_height > 0.0:
+                goal_z = float(np.clip(
+                    goal_height + self.terrain_follow_height,
+                    goal_z_min,
+                    goal_z_max,
+                ))
+            elif depth_offset > 0.0:
+                goal_z = float(np.clip(
+                    start_z + self.np_random.uniform(
+                        -depth_offset, depth_offset
+                    ),
+                    goal_z_min,
+                    goal_z_max,
+                ))
+            else:
+                goal_z = start_z
+            if goal_z_min <= goal_z <= goal_z_max:
                 self.goal = np.array([
-                    goal_xy[0], goal_xy[1], start_z
+                    goal_xy[0], goal_xy[1], goal_z
                 ], dtype=float)
-                self.current = self.current_speed_max * np.array([
-                    self.np_random.uniform(-1.0, 1.0),
-                    self.np_random.uniform(-1.0, 1.0),
+                speed = self.current_speed_max * self.np_random.uniform(
+                    0.25, 1.0
+                )
+                direction = self.np_random.uniform(0.0, 2.0 * np.pi)
+                self.current = speed * np.array([
+                    np.cos(direction),
+                    np.sin(direction),
                     self.np_random.uniform(-0.3, 0.3),
                 ])
                 return
-            if goal_height < best_height and goal_height < start_z:
-                best_height = goal_height
-                best_goal = np.array([
-                    goal_xy[0], goal_xy[1], start_z
-                ], dtype=float)
-        if best_goal is not None:
-            self.goal = best_goal
-            self.current = self.current_speed_max * np.array([
-                self.np_random.uniform(-1.0, 1.0),
-                self.np_random.uniform(-1.0, 1.0),
-                self.np_random.uniform(-0.3, 0.3),
-            ])
-            return
         raise RuntimeError("failed to generate a valid seabed scene")
 
     def _build_cost_field(self):
@@ -534,11 +696,144 @@ class KinematicUUVEnv(gym.Env):
         return self._path_observation(self._current_path())
 
     def _current_path(self):
-        if self._cached_path is None:
-            self._cached_path = self._plan_path(self.state["position"])
-        return self._cached_path
+        if self.planner_mode == "hybrid":
+            # A failed smooth/clearance validation is not permission to track
+            # an unrelated unvalidated Dijkstra polyline.
+            if self._hybrid_path is None:
+                return np.empty((0, 3), dtype=float)
+            return self._hybrid_path
+        # DAgger labels must be re-planned from the student's current
+        # position; a stale reset-time path can point through a mountain.
+        return self._plan_path(self.state["position"])
 
-    def _observe(self):
+    def _plan_hybrid_path(self):
+        from .hybrid_planner import (
+            build_esdf, UUVBody, HybridAStar, smooth_and_validate,
+        )
+        try:
+            esdf = build_esdf(self.terrain, resolution=10.0)
+            body = UUVBody(self.uuv_length, self.uuv_radius, spheres=7)
+            follow = self.terrain_follow_height
+            fixed_altitude = (
+                float(self.state["position"][2]) if follow <= 0.0 else None
+            )
+            planner = HybridAStar(
+                self.terrain, esdf, body, follow_height=follow,
+                fixed_altitude=fixed_altitude,
+                resolution=20.0, heading_bins=36, step=40.0,
+                # At 70 kn (36 m/s) and 20 m/s^2 lateral accel the
+                # kinematically feasible turn radius is ~65 m.
+                turn_radius=65.0, goal_tolerance=30.0,
+                clearance_margin=10.0, max_expansions=30000,
+            )
+            start = self.state["position"][:2]
+            goal = self.goal[:2]
+            result = planner.plan(start, goal)
+            smoothed = smooth_and_validate(
+                result, self.terrain, esdf, body, follow_height=follow,
+                clearance_margin=12.0, samples=250,
+                fixed_altitude=fixed_altitude,
+            )
+            if not smoothed.success:
+                # Do not silently fall back to an unvalidated path when the
+                # fixed-plane hull clearance or dynamic-profile check fails.
+                self._hybrid_path = None
+                return False
+            result = smoothed
+            if result.success and len(result.path) >= 2:
+                self._hybrid_path = np.asarray(result.path, dtype=float)
+                return True
+        except Exception as error:
+            print(f"Hybrid A* planning failed: {error}", flush=True)
+        self._hybrid_path = None
+        return False
+
+    def teacher_observation(self):
+        """Noise-free observation for the privileged teacher.
+
+        The student receives sonar/nav noise and dropout; the teacher must see
+        the true geometry, otherwise its action labels are corrupted by the
+        very disturbances the student is supposed to learn to reject.
+        """
+        return self._observe(clean=True)
+
+    @staticmethod
+    def _sonar_gap(sonar):
+        """Extract a local gap descriptor from the forward sonar fan.
+
+        Features (all normalized): gap bearing, gap width, left clearance,
+        right clearance, center offset, minimum clearance.  Only the current
+        sonar image is used; no global path/map enters this feature.
+        """
+        front_range = np.asarray(sonar[0], dtype=np.float32)
+        front_hit = np.asarray(sonar[1], dtype=np.float32)
+        mid = slice(3, 9)
+        distances = front_range[mid].min(axis=0)
+        hits = front_hit[mid].max(axis=0)
+        bins = int(distances.shape[-1])
+        free = (distances >= 0.10) & (hits < 0.5)
+        best_start = 0
+        best_end = -1
+        index = 0
+        while index < bins:
+            if not free[index]:
+                index += 1
+                continue
+            end = index
+            while end + 1 < bins and free[end + 1]:
+                end += 1
+            if end - index > best_end - best_start:
+                best_start, best_end = index, end
+            index = end + 1
+        half = max(bins / 2.0, 1.0)
+        if best_end >= best_start:
+            center = 0.5 * (best_start + best_end)
+            width = (best_end - best_start + 1) / bins
+        else:
+            center = float(np.argmax(distances))
+            width = 0.0
+        bearing = float(np.clip((center - half) / half, -1.0, 1.0))
+        left = float(np.max(distances[: bins // 2])) if bins > 1 else 0.0
+        right = float(np.max(distances[bins // 2:])) if bins > 1 else 0.0
+        center_index = int(np.clip(round(center), 0, bins - 1))
+        return np.array([
+            bearing,
+            float(np.clip(width, 0.0, 1.0)),
+            float(np.clip(left, 0.0, 1.0)),
+            float(np.clip(right, 0.0, 1.0)),
+            float(np.clip(distances[center_index], 0.0, 1.0)),
+            float(np.clip(np.min(distances), 0.0, 1.0)),
+        ], dtype=np.float32)
+
+    @staticmethod
+    def _min_pool_2d(values, size):
+        height, width = values.shape
+        ys = np.linspace(0, height, size + 1).astype(int)
+        xs = np.linspace(0, width, size + 1).astype(int)
+        pooled = np.ones((size, size), dtype=np.float32)
+        for row in range(size):
+            for col in range(size):
+                block = values[ys[row]:ys[row + 1], xs[col]:xs[col + 1]]
+                if block.size:
+                    pooled[row, col] = float(block.min())
+        return pooled
+
+    def _pooled_sonar(self, sonar):
+        return self._min_pool_2d(
+            np.asarray(sonar[0], dtype=np.float32), self.sonar_pool_size
+        )
+
+    def _depth_reference_now(self):
+        if self.terrain_follow_height > 0.0:
+            x, y = self.state["position"][:2]
+            return float(self.terrain.height(x, y)) + self.terrain_follow_height
+        return (
+            self.state["position"][2]
+            if self.depth_reference is None
+            else self.depth_reference
+        )
+
+    def _observe(self, clean=False):
         sensor_origin = self._sensor_origin()
         eta = np.array([
             *sensor_origin,
@@ -547,19 +842,27 @@ class KinematicUUVEnv(gym.Env):
             self.state["yaw"],
         ])
         sonar = self.sonar.observe(eta, self.terrain)
-        if self.sonar_noise_std > 0.0:
+        if not clean and self.sonar_noise_std > 0.0:
             sonar = sonar.copy()
             noise = self.np_random.normal(
                 0.0, self.sonar_noise_std, size=sonar[0::2].shape
             )
             sonar[0::2] = np.clip(sonar[0::2] + noise, 0.0, 1.0)
-        if self.sonar_history_length > 0:
+        if (
+            not clean
+            and self.sonar_dropout > 0.0
+            and len(self._sonar_history) > 0
+            and self.np_random.random() < self.sonar_dropout
+        ):
+            sonar = self._sonar_history[-1].copy()
+        if not clean:
             self._sonar_history.append(sonar.copy())
-            frames = list(self._sonar_history)
-            frames = [frames[0]] * (
-                self._sonar_history.maxlen - len(frames)
-            ) + frames
-            frames = frames[::self.sonar_history_stride]
+            if self.sonar_history_length > 0:
+                frames = list(self._sonar_history)
+                frames = [frames[0]] * (
+                    self._sonar_history.maxlen - len(frames)
+                ) + frames
+                frames = frames[::self.sonar_history_stride]
 
         delta = self.goal - self.state["position"]
         distance = float(np.linalg.norm(delta))
@@ -577,11 +880,14 @@ class KinematicUUVEnv(gym.Env):
             self.cruise_speed - self.state["speed"],
             float(np.clip(distance / 1000.0, 0.0, 1.0)),
         ], dtype=np.float32)
-        depth_reference = (
-            self.state["position"][2]
-            if self.depth_reference is None
-            else self.depth_reference
-        )
+        if not clean and self.nav_noise_scale > 0.0:
+            target = target + self.np_random.normal(
+                0.0, 1.0, size=4
+            ).astype(np.float32) * (
+                np.array([0.02, 0.02, 0.2, 0.001], dtype=np.float32)
+                * self.nav_noise_scale
+            )
+        depth_reference = self._depth_reference_now()
         motion = np.array([
             self.state["speed"],
             self.cruise_speed,
@@ -593,12 +899,48 @@ class KinematicUUVEnv(gym.Env):
             (self.state["position"][2] - depth_reference)
             / self.depth_hold_scale,
         ], dtype=np.float32)
+        if not clean and self.nav_noise_scale > 0.0:
+            motion = motion + self.np_random.normal(
+                0.0, 1.0, size=8
+            ).astype(np.float32) * (
+                np.array(
+                    [0.2, 0.0, 0.0, 0.0, 0.01, 0.005, 0.005, 0.05],
+                    dtype=np.float32,
+                ) * self.nav_noise_scale
+            )
         observation = {
             "sonar": sonar,
+            "sonar_gap": self._sonar_gap(sonar),
+            "sonar_pooled": self._pooled_sonar(sonar)
+            if self.sonar_pool_size > 0 else np.zeros((0,), dtype=np.float32),
             "target": target,
             "motion": motion,
         }
-        if self.sonar_history_length > 0:
+        if self.use_privileged:
+            position = self.state["position"]
+            goal_delta = self.goal - position
+            if self.terrain is not None:
+                ground = float(self.terrain.height(position[0], position[1]))
+            else:
+                ground = 0.0
+            clearance = position[2] - ground - self.uuv_radius
+            if self.use_dijkstra and self._cost_field is not None:
+                cost = float(self._dijkstra_cost(position))
+                if not np.isfinite(cost):
+                    cost = 5000.0
+            else:
+                cost = float(np.linalg.norm(goal_delta))
+            observation["privileged"] = np.array([
+                goal_delta[0] / 1000.0,
+                goal_delta[1] / 1000.0,
+                goal_delta[2] / 1000.0,
+                clearance / 15.0,
+                self.current[0],
+                self.current[1],
+                self.current[2],
+                min(cost, 5000.0) / 1000.0,
+            ], dtype=np.float32)
+        if not clean and self.sonar_history_length > 0:
             observation["sonar_history"] = np.stack(frames)
         return observation
 
@@ -608,18 +950,24 @@ class KinematicUUVEnv(gym.Env):
             "position": np.array([0.0, 0.0, 10.0], dtype=float),
             "yaw": 0.0,
             "pitch": 0.0,
-            "speed": self.speed_min,
+            "speed": (
+                self.cruise_speed
+                if not self.speed_control_enabled else self.speed_min
+            ),
             "yaw_rate": 0.0,
             "pitch_rate": 0.0,
         }
         self.steps = 0
+        self.filtered_action = np.zeros(3, dtype=float)
         self._sonar_history.clear()
         for _attempt in range(10):
             try:
                 self._sample_scene()
             except RuntimeError:
                 continue
-            self.depth_reference = float(self.state["position"][2])
+            self.depth_reference = float(self.goal[2])
+            if self.planner_mode == "hybrid":
+                self._plan_hybrid_path()
             if self.use_dijkstra:
                 self._build_cost_field()
                 reachable = np.isfinite(self._dijkstra_cost(
@@ -651,26 +999,29 @@ class KinematicUUVEnv(gym.Env):
             ),
         )
 
-    def _desired_speed(self, path, distance):
-        if path is None or len(path) < 2:
-            turn_factor = 1.0
-        else:
-            yaw_error = abs(self._path_observation(path)[1])
-            turn_factor = max(0.35, float(np.cos(yaw_error)))
-        desired = self.cruise_speed * turn_factor
-        brake_distance = 40.0 + self.state["speed"]
-        if distance < brake_distance:
-            desired = min(
-                desired,
-                max(
-                    self.speed_min,
-                    self.cruise_speed * distance / brake_distance,
-                ),
-            )
-        return float(np.clip(desired, self.speed_min, self.speed_max))
-
     def step(self, action):
+        if self.current_speed_max > 0.0:
+            alpha = min(1.0, self.dt / self.current_tau)
+            self.current += -alpha * self.current
+            self.current += self.np_random.normal(
+                0.0, self.current_noise_std * np.sqrt(self.dt), size=3
+            )
+            speed = float(np.linalg.norm(self.current))
+            if speed > self.current_speed_max:
+                self.current *= self.current_speed_max / speed
         action = np.clip(np.asarray(action, dtype=float), -1.0, 1.0)
+        if self.actuator_tau > 0.0:
+            alpha = min(1.0, self.dt / self.actuator_tau)
+            self.filtered_action += alpha * (action - self.filtered_action)
+            action = self.filtered_action.copy()
+        if self.actuator_noise_std > 0.0:
+            action = np.clip(
+                action + self.np_random.normal(
+                    0.0, self.actuator_noise_std, size=3
+                ),
+                -1.0,
+                1.0,
+            )
         previous_position = self.state["position"].copy()
         previous_yaw = float(self.state["yaw"])
         previous_pitch = float(self.state["pitch"])
@@ -682,19 +1033,22 @@ class KinematicUUVEnv(gym.Env):
             if self.use_dijkstra and self.build_teacher_path else None
         )
 
-        desired_speed = self.speed_min + 0.5 * (action[0] + 1.0) * (
-            self.speed_max - self.speed_min
-        )
-        acceleration = float(np.clip(
-            (desired_speed - self.state["speed"]) / self.dt,
-            -self.max_decel,
-            self.max_accel,
-        ))
-        self.state["speed"] = float(np.clip(
-            self.state["speed"] + acceleration * self.dt,
-            self.speed_min,
-            self.speed_max,
-        ))
+        if self.speed_control_enabled:
+            desired_speed = self.speed_min + 0.5 * (action[0] + 1.0) * (
+                self.speed_max - self.speed_min
+            )
+            acceleration = float(np.clip(
+                (desired_speed - self.state["speed"]) / self.dt,
+                -self.max_decel,
+                self.max_accel,
+            ))
+            self.state["speed"] = float(np.clip(
+                self.state["speed"] + acceleration * self.dt,
+                self.speed_min,
+                self.speed_max,
+            ))
+        else:
+            self.state["speed"] = float(self.cruise_speed)
 
         yaw_limit = self._yaw_rate_limit()
         target_yaw_rate = float(action[1] * yaw_limit)
@@ -707,7 +1061,10 @@ class KinematicUUVEnv(gym.Env):
             self.state["yaw"] + self.state["yaw_rate"] * self.dt
         ))
 
-        target_pitch_rate = float(action[2] * self.max_pitch_rate)
+        target_pitch_rate = (
+            float(action[2] * self.max_pitch_rate)
+            if self.pitch_control_enabled else 0.0
+        )
         self.state["pitch_rate"] = float(np.clip(
             target_pitch_rate,
             self.state["pitch_rate"] - self.max_yaw_accel * self.dt,
@@ -744,7 +1101,17 @@ class KinematicUUVEnv(gym.Env):
         ) <= self.goal_radius
         out_of_bounds = self._body_outside_bounds()
 
-        if self.reward_mode == "dijkstra":
+        if self.reward_mode == "progress":
+            # Dense, bounded progress signal: one step straight toward the
+            # goal is +1 regardless of episode distance or cruise speed.
+            navigation_shaping = (
+                old_distance - distance
+            ) / max(self.cruise_speed * self.dt, 1e-6)
+            distance_shaping = navigation_shaping
+            distance_potential = -distance / self.distance_potential_scale
+            dijkstra_potential = 0.0
+            dijkstra_shaping = 0.0
+        elif self.reward_mode == "dijkstra":
             cost_previous = self._dijkstra_cost(previous_position)
             cost_current = self._dijkstra_cost(position)
             dijkstra_potential = (
@@ -774,25 +1141,42 @@ class KinematicUUVEnv(gym.Env):
             navigation_shaping = distance_shaping
         observation = self._observe()
         speed = float(self.state["speed"])
-        brake_speed = math.sqrt(max(
-            2.0 * self.max_decel * (distance - self.goal_radius), 0.0
-        ))
-        terminal_speed = min(
-            self.cruise_speed, max(self.speed_min, brake_speed)
-        )
-        cruise_error = abs(speed - self.cruise_speed) / max(
-            self.cruise_speed, 1.0
-        )
-        terminal_error = abs(speed - terminal_speed) / max(
-            self.cruise_speed, 1.0
-        )
         braking = distance < (
             self.cruise_speed * self.cruise_speed
             / (2.0 * self.max_decel) + self.goal_radius
         )
-        speed_penalty = 0.8 * (
-            terminal_error if braking else cruise_error
-        )
+        if self.speed_control_enabled:
+            brake_speed = math.sqrt(max(
+                2.0 * self.max_decel * (distance - self.goal_radius), 0.0
+            ))
+            terminal_speed = min(
+                self.cruise_speed, max(self.speed_min, brake_speed)
+            )
+            cruise_error = abs(speed - self.cruise_speed) / max(
+                self.cruise_speed, 1.0
+            )
+            slow_reward = 0.0
+            if braking:
+                overspeed = max(0.0, speed - terminal_speed)
+                speed_penalty = min(
+                    self.terminal_brake_weight * overspeed / max(
+                        self.cruise_speed, 1.0
+                    ),
+                    0.02,
+                )
+                slow_reward = self.terminal_slow_weight * max(
+                    0.0, min(1.0, (terminal_speed - speed) / max(
+                        self.cruise_speed, 1.0
+                    ))
+                )
+            else:
+                speed_penalty = min(
+                    self.terminal_speed_weight * cruise_error, 0.02
+                )
+        else:
+            # No speed/braking authority in fixed-speed stages.
+            speed_penalty = 0.0
+            slow_reward = 0.0
         target_heading = math.atan2(
             self.goal[1] - self.state["position"][1],
             self.goal[0] - self.state["position"][0],
@@ -800,38 +1184,81 @@ class KinematicUUVEnv(gym.Env):
         heading_error = abs(self._wrap_angle(
             target_heading - self.state["yaw"]
         ))
+        previous_target_heading = math.atan2(
+            self.goal[1] - previous_position[1],
+            self.goal[0] - previous_position[0],
+        )
+        previous_heading_error = abs(self._wrap_angle(
+            previous_target_heading - previous_yaw
+        ))
+        # Potential-based shaping rewards improvement in yaw alignment without
+        # paying a constant bonus for merely staying alive or facing the goal.
+        yaw_alignment_shaping = self.yaw_alignment_weight * (
+            self.reward_gamma * math.cos(heading_error)
+            - math.cos(previous_heading_error)
+        )
+        target_pitch_error = abs(
+            math.atan2(
+                -(self.goal[2] - self.state["position"][2]),
+                max(float(np.hypot(
+                    self.goal[0] - self.state["position"][0],
+                    self.goal[1] - self.state["position"][1],
+                )), 1e-6),
+            ) - self.state["pitch"]
+        )
+        alignment_distance = max(100.0, 4.0 * speed)
         alignment_penalty = (
-            0.3 * heading_error / math.pi if distance < 100.0 else 0.0
+            self.terminal_alignment_weight * heading_error / math.pi
+            + self.terminal_pitch_alignment_weight
+            * target_pitch_error / math.pi
+            if distance < alignment_distance else 0.0
         )
         # Extra Euclidean potential in the last 50 m gives PPO a terminal
         # gradient without changing behaviour outside the capture region.
         near_goal_shaping = self.reward_gamma * (
-            -min(distance, 50.0) / 50.0
-        ) - (-min(old_distance, 50.0) / 50.0)
-        safety_penalty = max(0.0, 15.0 - clearance) / 15.0
-        depth_reference = (
-            self.state["position"][2]
-            if self.depth_reference is None
-            else self.depth_reference
+            -min(distance, 50.0) / self.terminal_potential_scale
+        ) - (
+            -min(old_distance, 50.0) / self.terminal_potential_scale
         )
+        safety_penalty = min(max(0.0, 15.0 - clearance) / 15.0, 0.02)
+        depth_reference = self._depth_reference_now()
         depth_error = abs(position[2] - depth_reference)
-        depth_hold_penalty = self.depth_hold_weight * min(
-            (depth_error / self.depth_hold_scale) ** 2,
-            1.0,
+        depth_hold_penalty = min(
+            self.depth_hold_weight * min(
+                (depth_error / self.depth_hold_scale) ** 2,
+                1.0,
+            ),
+            0.02,
         )
-        reward = (
-            navigation_shaping
-            + near_goal_shaping
-            - speed_penalty
-            - alignment_penalty
-            - 0.2 * safety_penalty
-            - depth_hold_penalty
-            - 0.02
-        )
+        if self.reward_mode == "progress":
+            progress_safety = max(
+                0.0,
+                min(
+                    1.0,
+                    (self.progress_safety_distance - clearance)
+                    / self.progress_safety_distance,
+                ),
+            )
+            reward = (
+                navigation_shaping
+                - self.progress_safety_weight * progress_safety
+            )
+        else:
+            reward = (
+                navigation_shaping
+                + yaw_alignment_shaping
+                + near_goal_shaping
+                - speed_penalty
+                - alignment_penalty
+                - 0.2 * safety_penalty
+                - depth_hold_penalty
+                - 0.02
+                + slow_reward
+            )
         if reached:
-            reward += 100.0
+            reward += self.reached_bonus
         if collided:
-            reward -= 200.0
+            reward -= self.collision_penalty
         if out_of_bounds:
             reward -= 200.0
 
@@ -859,7 +1286,7 @@ class KinematicUUVEnv(gym.Env):
         at_limit = self.steps >= self.max_steps
         info["timeout"] = at_limit and not terminated
         if info["timeout"]:
-            reward -= 150.0
+            reward -= self.timeout_penalty
             terminated = self.terminal_timeout
         truncated = at_limit and not self.terminal_timeout
         return observation, float(reward), terminated, truncated, info

@@ -1,0 +1,319 @@
+{
+  "algorithm": "PPO",
+  "plan_name": "B",
+  "policy_mode": "ppo_only_curriculum_plan_b",
+  "observation_type": "pooled_sonar_target_motion_no_privileged_v1",
+  "timesteps": 4000000,
+  "resume_model": "output_model/ppo_curriculum_gaussian_v2_from_stage9/best_stage_9_random_terrain_50kt.zip",
+  "start_stage": 9,
+  "num_envs": 32,
+  "episode_steps": 1500,
+  "stage_episode_steps": [
+    600,
+    600,
+    1000,
+    1200,
+    1400,
+    1700,
+    1800,
+    2000,
+    2200,
+    2600
+  ],
+  "goal_radius_m": 15.0,
+  "goal_depth_offset_m": 0.0,
+  "sonar_pool_size": 12,
+  "sonar_history_length": 0,
+  "policy_features": "pooled_sonar_mlp_no_lstm",
+  "curriculum": [
+    {
+      "name": "flat_30kt_pitch_locked_short",
+      "terrain_stage": 0,
+      "speed_knots": 30.0,
+      "speed_control_enabled": false,
+      "goal_distance_range": [
+        200.0,
+        400.0
+      ],
+      "pitch_control_enabled": false,
+      "episode_steps": 600,
+      "reward_mode": "progress",
+      "reached_bonus": 20.0,
+      "timeout_penalty": 20.0,
+      "goal_depth_offset": 0.0,
+      "sonar_noise_std": 0.0,
+      "nav_noise_scale": 0.0,
+      "sonar_dropout": 0.0,
+      "current_speed_max": 0.0
+    },
+    {
+      "name": "flat_30kt_pitch_control_short",
+      "terrain_stage": 0,
+      "speed_knots": 30.0,
+      "speed_control_enabled": true,
+      "goal_distance_range": [
+        200.0,
+        400.0
+      ],
+      "pitch_control_enabled": true,
+      "episode_steps": 600,
+      "reward_mode": "progress",
+      "reached_bonus": 20.0,
+      "timeout_penalty": 20.0,
+      "current_speed_max": 0.0,
+      "sonar_noise_std": 0.0,
+      "nav_noise_scale": 0.0,
+      "sonar_dropout": 0.0
+    },
+    {
+      "name": "flat_35kt",
+      "terrain_stage": 0,
+      "speed_knots": 35.0,
+      "speed_control_enabled": true,
+      "goal_distance_range": [
+        800.0,
+        1400.0
+      ],
+      "pitch_control_enabled": true,
+      "episode_steps": 1000,
+      "reward_mode": "progress",
+      "reached_bonus": 20.0,
+      "timeout_penalty": 20.0,
+      "current_speed_max": 0.0,
+      "sonar_noise_std": 0.0,
+      "nav_noise_scale": 0.0,
+      "sonar_dropout": 0.0
+    },
+    {
+      "name": "flat_40kt",
+      "terrain_stage": 0,
+      "speed_knots": 40.0,
+      "speed_control_enabled": true,
+      "goal_distance_range": [
+        1100.0,
+        1800.0
+      ],
+      "pitch_control_enabled": true,
+      "episode_steps": 1200,
+      "reward_mode": "progress",
+      "reached_bonus": 20.0,
+      "timeout_penalty": 20.0,
+      "current_speed_max": 0.0,
+      "sonar_noise_std": 0.0,
+      "nav_noise_scale": 0.0,
+      "sonar_dropout": 0.0
+    },
+    {
+      "name": "flat_45kt",
+      "terrain_stage": 0,
+      "speed_knots": 45.0,
+      "speed_control_enabled": true,
+      "goal_distance_range": [
+        1500.0,
+        2400.0
+      ],
+      "pitch_control_enabled": true,
+      "episode_steps": 1400,
+      "reward_mode": "progress",
+      "reached_bonus": 20.0,
+      "timeout_penalty": 20.0,
+      "current_speed_max": 0.0,
+      "sonar_noise_std": 0.0,
+      "nav_noise_scale": 0.0,
+      "sonar_dropout": 0.0
+    },
+    {
+      "name": "flat_50kt",
+      "terrain_stage": 0,
+      "speed_knots": 50.0,
+      "speed_control_enabled": true,
+      "goal_distance_range": [
+        2200.0,
+        3400.0
+      ],
+      "pitch_control_enabled": true,
+      "episode_steps": 1700,
+      "reward_mode": "progress",
+      "reached_bonus": 20.0,
+      "timeout_penalty": 20.0,
+      "current_speed_max": 0.0,
+      "sonar_noise_std": 0.0,
+      "nav_noise_scale": 0.0,
+      "sonar_dropout": 0.0
+    },
+    {
+      "name": "open_rolling_floor_50kt",
+      "terrain_stage": 1,
+      "speed_knots": 50.0,
+      "speed_control_enabled": true,
+      "goal_distance_range": [
+        2200.0,
+        3400.0
+      ],
+      "pitch_control_enabled": true,
+      "episode_steps": 1800,
+      "reward_mode": "progress",
+      "reached_bonus": 20.0,
+      "timeout_penalty": 20.0,
+      "current_speed_max": 0.0,
+      "sonar_noise_std": 0.0,
+      "nav_noise_scale": 0.0,
+      "sonar_dropout": 0.0
+    },
+    {
+      "name": "seamounts_50kt",
+      "terrain_stage": 2,
+      "speed_knots": 50.0,
+      "speed_control_enabled": true,
+      "goal_distance_range": [
+        2200.0,
+        3400.0
+      ],
+      "pitch_control_enabled": true,
+      "episode_steps": 2000,
+      "reward_mode": "progress",
+      "reached_bonus": 20.0,
+      "timeout_penalty": 20.0,
+      "current_speed_max": 0.0,
+      "sonar_noise_std": 0.02,
+      "nav_noise_scale": 0.5,
+      "sonar_dropout": 0.05
+    },
+    {
+      "name": "random_terrain_50kt",
+      "terrain_stage": 3,
+      "speed_knots": 50.0,
+      "speed_control_enabled": true,
+      "goal_distance_range": [
+        2200.0,
+        3400.0
+      ],
+      "pitch_control_enabled": true,
+      "episode_steps": 2200,
+      "reward_mode": "progress",
+      "reached_bonus": 20.0,
+      "timeout_penalty": 20.0,
+      "current_speed_max": 0.0,
+      "sonar_noise_std": 0.04,
+      "nav_noise_scale": 1.25,
+      "sonar_dropout": 0.12
+    },
+    {
+      "name": "terrain_current_50kt",
+      "terrain_stage": 3,
+      "speed_knots": 50.0,
+      "speed_control_enabled": true,
+      "goal_distance_range": [
+        2200.0,
+        3400.0
+      ],
+      "pitch_control_enabled": true,
+      "episode_steps": 2600,
+      "reward_mode": "progress",
+      "reached_bonus": 20.0,
+      "timeout_penalty": 20.0,
+      "current_speed_max": 2.8,
+      "sonar_noise_std": 0.055,
+      "nav_noise_scale": 1.75,
+      "sonar_dropout": 0.18
+    }
+  ],
+  "ppo_gamma": 0.99,
+  "ppo_gae_lambda": 0.95,
+  "learning_rate": 5e-05,
+  "batch_size": 2048,
+  "n_epochs": 10,
+  "policy_action_distribution": "DiagGaussianDistribution",
+  "optimizer_state_reset_on_resume": true,
+  "ent_coef": 0.005,
+  "detach_value_features": false,
+  "success_threshold": 0.8,
+  "eval_freq": 50000,
+  "eval_episodes": 200,
+  "eval_patience": 8,
+  "min_success_improvement": 0.02,
+  "rollback_drop": 0.08,
+  "max_rollbacks": 2,
+  "rollback_lr_scale": 0.5,
+  "min_learning_rate": 5e-05,
+  "max_target_speed_knots": 50.0,
+  "observation_normalization": {
+    "target_angles": "divide by pi",
+    "speed_error_mps": "divide by 50 kt (25.7222 m/s)",
+    "motion_speed_mps": "divide by 50 kt (25.7222 m/s)",
+    "yaw_rate_rad_s": "divide by 0.8",
+    "pitch_rad": "divide by 0.35",
+    "pitch_rate_rad_s": "divide by 0.20"
+  },
+  "env_kwargs": {
+    "terrain_resolution": 10.0,
+    "terrain_stage": 0,
+    "terrain_corridor": false,
+    "terrain_peak_count_range": [
+      0,
+      0
+    ],
+    "terrain_base_height_range": [
+      3.0,
+      3.0
+    ],
+    "terrain_roughness_scale": 0.0,
+    "terrain_max_height": 280.0,
+    "terrain_peak_sigma_range": [
+      30.0,
+      120.0
+    ],
+    "terrain_peak_amplitude_range": [
+      0.45,
+      1.0
+    ],
+    "terrain_safety_margin": 20.0,
+    "terrain_goal_clearance": 40.0,
+    "terrain_cruise_height": 60.0,
+    "terrain_follow_height": 90.0,
+    "goal_depth_offset": 0.0,
+    "goal_radius": 15.0,
+    "goal_distance_range": [
+      200.0,
+      400.0
+    ],
+    "speed_max": 25.722222220000003,
+    "planning_bounds": [
+      [
+        -500.0,
+        -2500.0,
+        0.0
+      ],
+      [
+        4000.0,
+        2500.0,
+        300.0
+      ]
+    ],
+    "use_dijkstra": false,
+    "build_teacher_path": false,
+    "reward_mode": "progress",
+    "reward_gamma": 0.99,
+    "progress_safety_weight": 0.25,
+    "progress_safety_distance": 50.0,
+    "reached_bonus": 20.0,
+    "timeout_penalty": 20.0,
+    "yaw_alignment_weight": 0.35,
+    "sonar_range_max": 300.0,
+    "sonar_pool_size": 12,
+    "sonar_history_length": 0,
+    "sonar_history_stride": 1,
+    "sonar_noise_std": 0.0,
+    "nav_noise_scale": 0.0,
+    "sonar_dropout": 0.0,
+    "current_speed_max": 0.0,
+    "actuator_tau": 0.45,
+    "actuator_noise_std": 0.018,
+    "use_privileged": false,
+    "sensor_backend": "gpu",
+    "sensor_device": "cuda",
+    "max_steps": 600,
+    "pitch_control_enabled": false,
+    "speed_control_enabled": false
+  }
+}

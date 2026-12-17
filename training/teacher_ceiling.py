@@ -12,14 +12,20 @@ out = {"success":0,"collision":0,"timeout":0,"out_of_bounds":0,"episodes":0}
 rows=[]
 for i in range(n):
     seed = seed0 + i
-    kw = _environment_kwargs(config, 800)
+    kw = _environment_kwargs(config, 1000)
     kw.update(use_dijkstra=True, build_teacher_path=True)
     env = KinematicUUVEnv(**kw)
     env.cruise_speed_override = 50.0 * KNOT_MPS
     try:
         obs,_ = env.reset(seed=seed)
         while True:
-            obs,_,term,trunc,info = env.step(teacher_action(obs, env.teacher_path_observation()))
+            obs,_,term,trunc,info = env.step(
+                teacher_action(
+                    env.teacher_observation(),
+                    env.teacher_path_observation(),
+                    sonar_range_max=env.sonar_range_max,
+                )
+            )
             if term or trunc: break
         kind = ("success" if info["reached"] else "collision" if info["collision"]
                 else "out_of_bounds" if info["out_of_bounds"] else "timeout")

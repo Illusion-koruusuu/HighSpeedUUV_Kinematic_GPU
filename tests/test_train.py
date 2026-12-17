@@ -29,11 +29,15 @@ class TrainDataTests(unittest.TestCase):
             "max_depth_error_m", "mean_final_depth_error_m", "min_clearance_m",
         ), 0.0)
         baseline.update(success_rate=0.7, collision_rate=0.15)
+        # Early stopping follows the component-wise selection metrics:
+        # success/collision/depth/final-distance improvements all reset the
+        # patience counter. Only an all-worse evaluation counts as a miss.
         cases = [
-            (0.8, 0.2, 0, 1, True),
+            (0.8, 0.2, 0, 0, True),
             (0.7, 0.1, 1, 0, True),
-            (0.6, 0.05, 1, 1, True),
-            (0.8, 0.15, 1, 2, False),
+            (0.6, 0.05, 1, 0, True),
+            (0.5, 0.2, 1, 1, True),
+            (0.5, 0.2, 1, 2, False),
         ]
         with tempfile.TemporaryDirectory() as tmp:
             info = Path(tmp) / "best_eval.json"

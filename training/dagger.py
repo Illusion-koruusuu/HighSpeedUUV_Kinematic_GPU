@@ -1,4 +1,5 @@
 """Collect teacher corrections on states visited by the current BC policy."""
+import functools
 import multiprocessing as mp
 from contextlib import ExitStack
 from traceback import format_exc
@@ -31,8 +32,9 @@ def collect_dagger_episode(job, *, record_clearance=False):
         observation, _ = env.reset(seed=int(seed))
         while True:
             teacher = teacher_action(
-                observation,
+                env.teacher_observation(),
                 path=env.teacher_path_observation(),
+                sonar_range_max=env.sonar_range_max,
             )
             observations.append(compact_student_observation(observation))
             actions.append(np.asarray(teacher, dtype=np.float32).copy())
@@ -70,7 +72,7 @@ def collect_dagger_episode(job, *, record_clearance=False):
 
 def collect_dagger_dataset(model_path, target_steps, seed_start, speeds_knots,
                            episode_steps=800, workers=4, env_kwargs=None,
-                           deterministic=True):
+                           deterministic=True, record_clearance=False):
     speeds_knots = tuple(float(value) for value in speeds_knots)
     if not speeds_knots:
         raise ValueError("at least one DAgger speed is required")
@@ -83,6 +85,10 @@ def collect_dagger_dataset(model_path, target_steps, seed_start, speeds_knots,
     outcomes = {"success": 0, "collision": 0, "out_of_bounds": 0, "timeout": 0}
     context = mp.get_context("spawn")
     pool = context.Pool(workers) if workers > 1 else None
+    episode_fn = (
+        functools.partial(collect_dagger_episode, record_clearance=True)
+        if record_clearance else collect_dagger_episode
+    )
     try:
         while collected < target_steps:
             if attempts >= max_attempts:
@@ -101,9 +107,9 @@ def collect_dagger_dataset(model_path, target_steps, seed_start, speeds_knots,
                 for index in range(batch_size)
             ]
             if pool is None:
-                batch = [collect_dagger_episode(job) for job in jobs]
+                batch = [episode_fn(job) for job in jobs]
             else:
-                batch = pool.map(collect_dagger_episode, jobs)
+                batch = pool.map(episode_fn, jobs)
             attempts += len(jobs)
             for episode in batch:
                 if episode is None:
@@ -125,7 +131,7 @@ def collect_dagger_dataset(model_path, target_steps, seed_start, speeds_knots,
 
 
 def _merge_dagger_results(results, collected, attempts, outcomes):
-    return {
+    merged = {
         "observations": {
             key: np.concatenate([episode["observations"][key] for episode in results])
             for key in results[0]["observations"]
@@ -136,6 +142,11 @@ def _merge_dagger_results(results, collected, attempts, outcomes):
         "attempts": attempts,
         "outcomes": outcomes,
     }
+    if "clearance_m" in results[0]:
+        merged["clearance_m"] = np.concatenate(
+            [episode["clearance_m"] for episode in results]
+        )
+    return merged
 
 
 def _rollout_worker(connection, episode_steps, env_kwargs):
@@ -150,7 +161,11 @@ def _rollout_worker(connection, episode_steps, env_kwargs):
                     env.cruise_speed_override = speed * KNOT_MPS
                     observation, _ = env.reset(seed=seed)
                     while True:
-                        teacher = teacher_action(observation, env.teacher_path_observation())
+                        teacher = teacher_action(
+                            env.teacher_observation(),
+                            env.teacher_path_observation(),
+                            sonar_range_max=env.sonar_range_max,
+                        )
                         connection.send(("step", (observation, teacher)))
                         action = connection.recv()
                         observation, _, terminated, truncated, info = env.step(action)

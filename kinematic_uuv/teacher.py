@@ -2,8 +2,12 @@
 import numpy as np
 
 
-def teacher_action(observation, path):
-    """Generate a teacher action from student observations and private path."""
+def teacher_action(observation, path, sonar_range_max=150.0):
+    """Generate a teacher action from noise-free observations and a private path.
+
+    ``sonar_range_max`` is required because the sonar observations are
+    normalized to that range; the old code hard-coded 150 m.
+    """
     path_observation = np.asarray(path, dtype=np.float32)
     path_yaw = float(path_observation[1])
     path_pitch = float(path_observation[0])
@@ -16,7 +20,7 @@ def teacher_action(observation, path):
     yaw_rate = float(motion[4])
     pitch_rate = float(motion[6])
 
-    terminal_distance = max(30.0, 2.5 * speed)
+    terminal_distance = max(100.0, 4.0 * speed)
     terminal_weight = float(np.clip(
         (terminal_distance - remaining_distance) / terminal_distance,
         0.0, 1.0,
@@ -33,12 +37,18 @@ def teacher_action(observation, path):
     sonar = observation["sonar"]
     front_hits = sonar[1] > 0.5
     front_distance = sonar[0]
+    sonar_range = max(float(sonar_range_max), 1e-6)
     near_front = bool(np.any(front_hits[:, 16:32]
-                             & (front_distance[:, 16:32] < 50.0 / 150.0)))
-    side_hits = (sonar[[3, 5]] > 0.5) & (sonar[[2, 4]] < 25.0 / 150.0)
+                             & (front_distance[:, 16:32]
+                                < 40.0 / sonar_range)))
+    side_hits = (sonar[[3, 5]] > 0.5) & (
+        sonar[[2, 4]] < 20.0 / sonar_range
+    )
     if near_front or np.any(side_hits):
         turn_factor *= 0.55
-    desired_speed = cruise * turn_factor
+    # Slow the teacher in difficult terrain; a 70 kn cruise is too fast
+    # to track tight terrain-following paths with a 34.69 m hull.
+    desired_speed = min(cruise * turn_factor, 55.0 * 0.514444)
 
     # Start reducing speed early enough for the environment's 3 m/s^2 braking
     # limit, then converge on the actual goal point in the terminal phase.

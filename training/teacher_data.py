@@ -6,6 +6,8 @@ import numpy as np
 
 from kinematic_uuv.env import KNOT_MPS, KinematicUUVEnv
 from kinematic_uuv.teacher import teacher_action
+from kinematic_uuv.mpc_teacher import decoupled_mpc_action
+from kinematic_uuv.local_nmpc_teacher import local_nmpc_action
 
 
 def compact_student_observation(observation):
@@ -39,10 +41,14 @@ def collect_teacher_episode(job):
     try:
         observation, _ = env.reset(seed=int(seed))
         while True:
-            action = teacher_action(
-                observation,
-                path=env.teacher_path_observation(),
-            )
+            if getattr(env, "teacher_mode", "local_nmpc") in ("mpc", "local_nmpc"):
+                action = local_nmpc_action(env)
+            else:
+                action = teacher_action(
+                    env.teacher_observation(),
+                    path=env.teacher_path_observation(),
+                    sonar_range_max=env.sonar_range_max,
+                )
             observations.append(compact_student_observation(observation))
             actions.append(np.asarray(action, dtype=np.float32).copy())
             observation, _, terminated, truncated, info = env.step(action)

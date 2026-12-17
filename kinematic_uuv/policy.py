@@ -3,7 +3,7 @@ import copy
 
 import torch
 from torch import nn
-from stable_baselines3.common.distributions import SquashedDiagGaussianDistribution
+from stable_baselines3.common.distributions import DiagGaussianDistribution
 from stable_baselines3.common.policies import ActorCriticPolicy
 from stable_baselines3.common.preprocessing import get_action_dim
 from stable_baselines3.common.torch_layers import BaseFeaturesExtractor
@@ -39,7 +39,7 @@ class SonarCNNFeaturesExtractor(BaseFeaturesExtractor):
                 batch_first=True,
             )
             sonar_features = 128
-        self.state_keys = ("target", "motion")
+        self.state_keys = ("target", "motion", "sonar_gap")
         state_dim = sum(observation_space.spaces[key].shape[0]
                         for key in self.state_keys)
         self.state_mlp = nn.Sequential(
@@ -73,8 +73,64 @@ class SonarCNNFeaturesExtractor(BaseFeaturesExtractor):
         ))
 
 
+class LowDimFeaturesExtractor(BaseFeaturesExtractor):
+    """Pooled-sonar MLP; no CNN, no LSTM.
+
+    The sonar image is min-pooled to a small grid (default 12x12) and
+    concatenated with target/motion/sonar_gap.  The static seabed makes
+    temporal memory unnecessary for the Plan-B PPO curriculum.
+    """
+
+    def __init__(self, observation_space, features_dim=256):
+        super().__init__(observation_space, features_dim)
+        sonar_space = observation_space.spaces["sonar_pooled"]
+        sonar_dim = int(sonar_space.shape[0] * sonar_space.shape[1])
+        self.sonar_key = "sonar_pooled"
+        self.state_keys = ("target", "motion", "sonar_gap")
+        state_dim = sum(
+            observation_space.spaces[key].shape[0]
+            for key in self.state_keys
+        )
+        self.sonar_mlp = nn.Sequential(
+            nn.Linear(sonar_dim, 256),
+            nn.ReLU(),
+        )
+        self.state_mlp = nn.Sequential(
+            nn.Linear(state_dim, 128),
+            nn.ReLU(),
+            nn.Linear(128, 128),
+            nn.ReLU(),
+        )
+        self.fusion = nn.Sequential(
+            nn.Linear(256 + 128, features_dim),
+            nn.ReLU(),
+        )
+
+    def forward(self, observations):
+        sonar = observations[self.sonar_key].flatten(start_dim=1)
+        target = observations["target"].clone()
+        motion = observations["motion"].clone()
+        # Keep heterogeneous navigation units on comparable scales. Sonar,
+        # normalized distance, depth error, and sonar_gap are already bounded.
+        target[:, 0:2] /= 3.14159265
+        target[:, 2] /= 25.7222  # 50 kt in m/s
+        motion[:, 0:4] /= 25.7222
+        motion[:, 4] /= 0.8       # yaw rate (rad/s)
+        motion[:, 5] /= 0.35      # pitch (rad)
+        motion[:, 6] /= 0.20      # pitch rate (rad/s)
+        state = torch.cat((target, motion, observations["sonar_gap"]), dim=1)
+        return self.fusion(torch.cat(
+            (self.sonar_mlp(sonar), self.state_mlp(state)), dim=1
+        ))
+
+
 class BoundedActorCriticPolicy(ActorCriticPolicy):
-    """PPO policy whose Gaussian is squashed into the normalized action box."""
+    """PPO policy with an unbounded Gaussian and clipped normalized actions.
+
+    Standard PPO uses a Gaussian log-density and clips sampled actions to the
+    Box bounds in the environment.  Avoiding tanh squashing keeps log-probs
+    and KL well-conditioned when a control saturates at +/-1.
+    """
 
     def __init__(
         self,
@@ -95,10 +151,35 @@ class BoundedActorCriticPolicy(ActorCriticPolicy):
         super().__init__(*args, **kwargs)
 
     def _build(self, lr_schedule):
-        self.action_dist = SquashedDiagGaussianDistribution(
+        self.action_dist = DiagGaussianDistribution(
             get_action_dim(self.action_space)
         )
         super()._build(lr_schedule)
+        # Privileged critic: the actor path ignores this key, the value head
+        # receives a separate embedding of the true goal/clearance/current/cost.
+        self.privileged_net = None
+        privileged_space = self.observation_space.spaces.get("privileged")
+        if privileged_space is not None:
+            privileged_dim = 1
+            for size in privileged_space.shape:
+                privileged_dim *= int(size)
+            self.privileged_net = nn.Sequential(
+                nn.Linear(privileged_dim, 64),
+                nn.ReLU(),
+                nn.Linear(64, 64),
+                nn.ReLU(),
+            )
+            latent_dim_vf = self.mlp_extractor.latent_dim_vf
+            self.value_net = nn.Linear(latent_dim_vf + 64, 1)
+            base_lr = self.optimizer.param_groups[0]["lr"]
+            self.optimizer.add_param_group({
+                "params": self.value_net.parameters(),
+                "lr": base_lr,
+            })
+            self.optimizer.add_param_group({
+                "params": self.privileged_net.parameters(),
+                "lr": base_lr,
+            })
         self.residual_action_net = None
         if self.residual_scale is not None:
             action_dim = get_action_dim(self.action_space)
@@ -135,6 +216,39 @@ class BoundedActorCriticPolicy(ActorCriticPolicy):
             mean_actions, self.log_std
         )
 
+    def _values_from_latent(self, latent_vf, observations):
+        if self.privileged_net is not None:
+            latent_vf = torch.cat((
+                latent_vf,
+                self.privileged_net(observations["privileged"]),
+            ), dim=1)
+        return self.value_net(latent_vf)
+
+    def predict_values(self, obs):
+        features = self.extract_features(obs)
+        if self.share_features_extractor:
+            latent_vf = self.mlp_extractor.value_net(features)
+        else:
+            _, vf_features = features
+            latent_vf = self.mlp_extractor.value_net(vf_features)
+        return self._values_from_latent(latent_vf, obs)
+
+    def forward(self, observations, deterministic=False,
+                episode_start=None):
+        features = self.extract_features(observations)
+        if self.share_features_extractor:
+            latent_pi, latent_vf = self.mlp_extractor(features)
+        else:
+            pi_features, vf_features = features
+            latent_pi = self.mlp_extractor.policy_net(pi_features)
+            latent_vf = self.mlp_extractor.value_net(vf_features)
+        distribution = self._get_action_dist_from_latent(latent_pi)
+        actions = distribution.get_actions(deterministic=deterministic)
+        log_prob = distribution.log_prob(actions)
+        actions = actions.reshape((-1, *self.action_space.shape))
+        values = self._values_from_latent(latent_vf, observations)
+        return actions, values, log_prob
+
     def evaluate_actions(self, observations, actions):
         features = self.extract_features(observations)
         latent_pi = self.mlp_extractor.policy_net(features)
@@ -154,7 +268,7 @@ class BoundedActorCriticPolicy(ActorCriticPolicy):
             self.log_std,
         )
         log_prob = distribution.log_prob(actions)
-        values = self.value_net(latent_vf)
+        values = self._values_from_latent(latent_vf, observations)
         entropy = distribution.entropy()
         reference = self.__dict__.get("_bc_reference")
         if reference is None:
@@ -186,6 +300,8 @@ class BoundedActorCriticPolicy(ActorCriticPolicy):
         self.action_net.requires_grad_(enabled)
         self.value_net.requires_grad_(enabled)
         self.log_std.requires_grad_(False)
+        if self.privileged_net is not None:
+            self.privileged_net.requires_grad_(False)
         if self.residual_action_net is not None:
             self.residual_action_net.requires_grad_(False)
 
@@ -199,6 +315,8 @@ class BoundedActorCriticPolicy(ActorCriticPolicy):
         self.residual_action_net.requires_grad_(False)
         self.mlp_extractor.value_net.requires_grad_(True)
         self.value_net.requires_grad_(True)
+        if self.privileged_net is not None:
+            self.privileged_net.requires_grad_(True)
 
     def enable_residual_updates(self):
         if self.residual_action_net is not None:
@@ -215,6 +333,8 @@ class BoundedActorCriticPolicy(ActorCriticPolicy):
             self.residual_action_net.requires_grad_(False)
         self.mlp_extractor.value_net.requires_grad_(True)
         self.value_net.requires_grad_(True)
+        if self.privileged_net is not None:
+            self.privileged_net.requires_grad_(True)
 
     def enable_full_updates(self):
         """Unfreeze the whole actor after critic warmup."""
