@@ -35,6 +35,15 @@ from kinematic_uuv.ppo import ResidualPPO
 from training.gpu_eval import _evaluate_gpu
 
 
+# Two-stage safety shaping applied to the true swept hull clearance.
+# Soft cubic warning starts at 50 m and reaches its maximum at 5 m; the
+# hard linear barrier then grows from 0 at 5 m to 1.5 per step at contact.
+DEFAULT_PROGRESS_SAFETY_WEIGHT = 0.35
+DEFAULT_PROGRESS_SAFETY_DISTANCE = 50.0
+DEFAULT_PROGRESS_SAFETY_HARD_WEIGHT = 1.5
+DEFAULT_PROGRESS_SAFETY_HARD_DISTANCE = 5.0
+
+
 # Horizons are sized from each stage's maximum travel distance and nominal
 # speed, with margin for acceleration, turning, and terrain detours.  Reusing
 # one long horizon for the short stages creates delayed failure signals and
@@ -339,6 +348,7 @@ class CurriculumEvalCallback(BaseCallback):
         self.min_learning_rate = float(min_learning_rate)
         self.best_stage_success = -1.0
         self.best_stage_checkpoint_success = -1.0
+        self.best_stage_checkpoint_row = None
         self.best_policy_state = None
         self.best_optimizer_state = None
         self.rollbacks_this_stage = 0
@@ -411,6 +421,13 @@ class CurriculumEvalCallback(BaseCallback):
                 "success_rate", "collision_rate", "out_of_bounds_rate",
                 "timeout_rate", "mean_final_distance_m",
                 "mean_depth_error_m", "mean_steps",
+                "clearance_safety_distance_m",
+                "mean_min_clearance_m", "median_min_clearance_m",
+                "min_clearance_p25_m", "near_miss_rate",
+                "near_miss_count", "success_near_miss_rate",
+                "success_mean_min_clearance_m",
+                "success_min_clearance_p25_m",
+                "collision_min_clearance_m",
             ) if key in summary},
         }
         # Persist terminal geometry for failed episodes, especially to
@@ -445,6 +462,10 @@ class CurriculumEvalCallback(BaseCallback):
             f"@ {self.num_timesteps} ({stage_episode_steps} steps): "
             f"success={row['success_rate']:.0%}, "
             f"collision={row['collision_rate']:.0%}, "
+            f"near_miss={row.get('near_miss_rate', 0.0):.1%}, "
+            f"min_clear(mean/p25)="
+            f"{row.get('mean_min_clearance_m', float('nan')):.2f}/"
+            f"{row.get('min_clearance_p25_m', float('nan')):.2f} m, "
             f"timeout={row['timeout_rate']:.0%}, "
             f"oob_xyz=({row['oob_mean_terminal_x_m']}, "
             f"{row['oob_mean_terminal_y_m']}, "
@@ -453,8 +474,9 @@ class CurriculumEvalCallback(BaseCallback):
             flush=True,
         )
         success = float(row["success_rate"])
-        if success > self.best_stage_checkpoint_success:
+        if self._is_checkpoint_better(row):
             self.best_stage_checkpoint_success = success
+            self.best_stage_checkpoint_row = copy.deepcopy(row)
             checkpoint = self.output / (
                 f"best_stage_{self.curriculum.stage_index + 1}_"
                 f"{stage['name']}"
@@ -475,6 +497,7 @@ class CurriculumEvalCallback(BaseCallback):
             if advanced:
                 self.best_stage_success = -1.0
                 self.best_stage_checkpoint_success = -1.0
+                self.best_stage_checkpoint_row = None
                 self.best_policy_state = None
                 self.best_optimizer_state = None
                 self.rollbacks_this_stage = 0
@@ -519,6 +542,44 @@ class CurriculumEvalCallback(BaseCallback):
             )
             return False
         return True
+
+    def _is_checkpoint_better(self, row):
+        """Safety-aware lexicographic checkpoint selection.
+
+        Success rate remains the primary objective. When two evaluations
+        reach the same success rate, prefer fewer collisions, then fewer
+        non-collision near misses inside the safety floor, then higher
+        dispersion of minimum clearances.
+        """
+        best = self.best_stage_checkpoint_row
+        if best is None:
+            return True
+        eps = 1e-9
+        success = float(row["success_rate"])
+        best_success = float(best["success_rate"])
+        if success > best_success + eps:
+            return True
+        if success < best_success - eps:
+            return False
+        for key in ("collision_rate", "near_miss_rate"):
+            value = float(row.get(key, 0.0) or 0.0)
+            best_value = float(best.get(key, 0.0) or 0.0)
+            if value < best_value - eps:
+                return True
+            if value > best_value + eps:
+                return False
+        for key in ("min_clearance_p25_m", "mean_min_clearance_m"):
+            value = row.get(key)
+            best_value = best.get(key)
+            if value is None or best_value is None:
+                continue
+            value = float(value)
+            best_value = float(best_value)
+            if value > best_value + eps:
+                return True
+            if value < best_value - eps:
+                return False
+        return False
 
     def _schedule_rollback_if_needed(self, success):
         if (
@@ -606,8 +667,22 @@ def build_env_kwargs(args):
             "reward_mode", "euclidean"
         ),
         "reward_gamma": args.gamma,
-        "progress_safety_weight": 0.25,
-        "progress_safety_distance": 50.0,
+        "progress_safety_weight": float(getattr(
+            args, "progress_safety_weight",
+            DEFAULT_PROGRESS_SAFETY_WEIGHT,
+        )),
+        "progress_safety_distance": float(getattr(
+            args, "progress_safety_distance",
+            DEFAULT_PROGRESS_SAFETY_DISTANCE,
+        )),
+        "progress_safety_hard_weight": float(getattr(
+            args, "progress_safety_hard_weight",
+            DEFAULT_PROGRESS_SAFETY_HARD_WEIGHT,
+        )),
+        "progress_safety_hard_distance": float(getattr(
+            args, "progress_safety_hard_distance",
+            DEFAULT_PROGRESS_SAFETY_HARD_DISTANCE,
+        )),
         "reached_bonus": CURRICULUM_STAGES[0].get(
             "reached_bonus", 100.0
         ),
@@ -683,6 +758,26 @@ def main():
     parser.add_argument("--max-rollbacks", type=int, default=2)
     parser.add_argument("--rollback-lr-scale", type=float, default=0.5)
     parser.add_argument("--min-learning-rate", type=float, default=5e-5)
+    parser.add_argument(
+        "--progress-safety-weight", type=float,
+        default=DEFAULT_PROGRESS_SAFETY_WEIGHT,
+        help="weight of the cubic soft clearance warning",
+    )
+    parser.add_argument(
+        "--progress-safety-distance", type=float,
+        default=DEFAULT_PROGRESS_SAFETY_DISTANCE,
+        help="outer distance in metres where the soft warning begins",
+    )
+    parser.add_argument(
+        "--progress-safety-hard-weight", type=float,
+        default=DEFAULT_PROGRESS_SAFETY_HARD_WEIGHT,
+        help="per-step linear penalty weight reached at contact",
+    )
+    parser.add_argument(
+        "--progress-safety-hard-distance", type=float,
+        default=DEFAULT_PROGRESS_SAFETY_HARD_DISTANCE,
+        help="hard safety floor in metres",
+    )
     parser.add_argument("--seed", type=int, default=1)
     parser.add_argument("--device", default="cuda")
     parser.add_argument(
@@ -721,6 +816,20 @@ def main():
         parser.error("--rollback-lr-scale must be in (0, 1]")
     if args.min_learning_rate <= 0.0:
         parser.error("--min-learning-rate must be positive")
+    if args.progress_safety_weight < 0.0:
+        parser.error("--progress-safety-weight must be nonnegative")
+    if args.progress_safety_hard_weight < 0.0:
+        parser.error("--progress-safety-hard-weight must be nonnegative")
+    if args.progress_safety_hard_distance <= 0.0:
+        parser.error("--progress-safety-hard-distance must be positive")
+    if (
+        args.progress_safety_distance
+        <= args.progress_safety_hard_distance
+    ):
+        parser.error(
+            "--progress-safety-distance must exceed "
+            "--progress-safety-hard-distance"
+        )
     if args.start_stage < 1 or args.start_stage > len(CURRICULUM_STAGES):
         parser.error("--start-stage is outside the curriculum")
     if args.resume is not None and not args.resume.is_file():
@@ -840,6 +949,22 @@ def main():
         "rollback_lr_scale": args.rollback_lr_scale,
         "min_learning_rate": args.min_learning_rate,
         "max_target_speed_knots": 50.0,
+        "safety_objective": {
+            "clearance_definition": "true swept hull clearance (m)",
+            "soft_weight": env_kwargs["progress_safety_weight"],
+            "soft_outer_distance_m": env_kwargs[
+                "progress_safety_distance"
+            ],
+            "soft_power": 3.0,
+            "hard_weight": env_kwargs["progress_safety_hard_weight"],
+            "hard_distance_m": env_kwargs[
+                "progress_safety_hard_distance"
+            ],
+            "checkpoint_tie_break": [
+                "collision_rate", "near_miss_rate",
+                "min_clearance_p25_m", "mean_min_clearance_m",
+            ],
+        },
         "observation_normalization": {
             "target_angles": "divide by pi",
             "speed_error_mps": "divide by 50 kt (25.7222 m/s)",

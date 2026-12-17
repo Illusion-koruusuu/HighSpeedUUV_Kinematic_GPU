@@ -289,6 +289,8 @@ class GpuTerrainVectorEnv(VecEnv):
             "dijkstra_potential_scale", "distance_potential_scale",
             "reward_gamma", "yaw_alignment_weight",
             "progress_safety_weight", "progress_safety_distance",
+            "progress_safety_hard_weight",
+            "progress_safety_hard_distance",
             "sonar_history_length",
             "sonar_history_stride", "sonar_pool_size",
             "current_tau", "current_noise_std",
@@ -1297,15 +1299,34 @@ class GpuTerrainVectorEnv(VecEnv):
             )
         ).clamp_max(0.02)
         if self.reward_mode == "progress":
-            progress_safety = (
-                (self.progress_safety_distance - clearance)
-                / max(self.progress_safety_distance, 1e-6)
+            # Keep early warning (soft_distance) and a hard safety floor
+            # (hard_distance) as one continuous, bounded penalty.
+            soft_distance = self.progress_safety_distance
+            hard_distance = self.progress_safety_hard_distance
+            soft_span = max(soft_distance - hard_distance, 1e-6)
+            soft_fraction = (
+                (soft_distance - clearance) / soft_span
             ).clamp(0.0, 1.0)
+            hard_fraction = (
+                (hard_distance - clearance) / max(hard_distance, 1e-6)
+            ).clamp(0.0, 1.0)
+            progress_safety_soft = (
+                self.progress_safety_weight * soft_fraction.pow(3)
+            )
+            progress_safety_hard = (
+                self.progress_safety_hard_weight * hard_fraction
+            )
+            progress_safety_penalty = (
+                progress_safety_soft + progress_safety_hard
+            )
             reward = (
                 navigation_shaping
-                - self.progress_safety_weight * progress_safety
+                - progress_safety_penalty
             )
         else:
+            progress_safety_penalty = torch.zeros_like(clearance)
+            progress_safety_soft = torch.zeros_like(clearance)
+            progress_safety_hard = torch.zeros_like(clearance)
             reward = (
                 navigation_shaping
                 + yaw_alignment_shaping
@@ -1366,6 +1387,7 @@ class GpuTerrainVectorEnv(VecEnv):
             self.goals[:, 1],
             self.goals[:, 2],
             yaw_alignment_shaping,
+            progress_safety_penalty,
         ), dim=1).detach().cpu().numpy()
         flags = torch.stack((
             collided, reached, out_of_bounds, timeout,
@@ -1397,6 +1419,7 @@ class GpuTerrainVectorEnv(VecEnv):
                 "yaw_rate_rad_s": float(values[index, 2]),
                 "pitch_rad": float(values[index, 3]),
                 "clearance_m": float(values[index, 4]),
+                "progress_safety_penalty": float(values[index, 15]),
                 "depth_hold_error_m": float(values[index, 5]),
                 "depth_hold_penalty": float(values[index, 6]),
                 "dijkstra_potential": float(values[index, 7]),

@@ -22,6 +22,7 @@ from training.train_ppo_curriculum import (
     build_env_kwargs,
     build_policy_kwargs,
 )
+from training.gpu_eval import _evaluation_summary
 
 
 class _FakeRawEnv:
@@ -91,8 +92,10 @@ class PlanBCurriculumConfigTests(unittest.TestCase):
         env_kwargs = build_env_kwargs(args)
         self.assertEqual(env_kwargs["reward_mode"], "progress")
         self.assertEqual(env_kwargs["reward_gamma"], 0.99)
-        self.assertEqual(env_kwargs["progress_safety_weight"], 0.25)
+        self.assertEqual(env_kwargs["progress_safety_weight"], 0.35)
         self.assertEqual(env_kwargs["progress_safety_distance"], 50.0)
+        self.assertEqual(env_kwargs["progress_safety_hard_weight"], 1.5)
+        self.assertEqual(env_kwargs["progress_safety_hard_distance"], 5.0)
         self.assertEqual(env_kwargs["reached_bonus"], 20.0)
         self.assertEqual(env_kwargs["timeout_penalty"], 20.0)
         self.assertEqual(env_kwargs["goal_depth_offset"], 0.0)
@@ -139,6 +142,107 @@ class PlanBCurriculumConfigTests(unittest.TestCase):
             StageCurriculumCallback(start_stage=-1)
         with self.assertRaises(ValueError):
             StageCurriculumCallback(start_stage=len(CURRICULUM_STAGES))
+
+    def test_checkpoint_selection_breaks_success_ties_by_safety(self):
+        callback = CurriculumEvalCallback(
+            "/tmp/planb_unused_eval", 2600, 200, 500000, 50000, {}, "cpu",
+            StageCurriculumCallback(start_stage=9), 0.8, 8, 0.02,
+        )
+        baseline = {
+            "success_rate": 0.875,
+            "collision_rate": 0.12,
+            "near_miss_rate": 0.12,
+            "min_clearance_p25_m": 8.19,
+            "mean_min_clearance_m": 15.90,
+        }
+        worse_same_success = {
+            **baseline,
+            "collision_rate": 0.13,
+            "near_miss_rate": 0.04,
+            "min_clearance_p25_m": 12.0,
+            "mean_min_clearance_m": 20.0,
+        }
+        safer_same_success = {
+            **baseline,
+            "collision_rate": 0.05,
+            "near_miss_rate": 0.01,
+            "min_clearance_p25_m": 14.0,
+            "mean_min_clearance_m": 24.0,
+        }
+        higher_success = {**worse_same_success, "success_rate": 0.885}
+        self.assertTrue(callback._is_checkpoint_better(baseline))
+        callback.best_stage_checkpoint_row = baseline
+        self.assertFalse(
+            callback._is_checkpoint_better(worse_same_success)
+        )
+        self.assertTrue(
+            callback._is_checkpoint_better(safer_same_success)
+        )
+        self.assertTrue(callback._is_checkpoint_better(higher_success))
+
+    def test_safety_objective_can_be_overridden_from_cli(self):
+        args = argparse.Namespace(
+            goal_radius=15.0,
+            goal_depth_offset=0.0,
+            sonar_pool_size=12,
+            sonar_history_length=0,
+            sonar_history_stride=1,
+            episode_steps=1500,
+            gamma=0.99,
+            log_std_init=-1.0,
+            progress_safety_weight=0.40,
+            progress_safety_distance=45.0,
+            progress_safety_hard_weight=2.0,
+            progress_safety_hard_distance=4.0,
+        )
+        env_kwargs = build_env_kwargs(args)
+        self.assertEqual(env_kwargs["progress_safety_weight"], 0.40)
+        self.assertEqual(env_kwargs["progress_safety_distance"], 45.0)
+        self.assertEqual(env_kwargs["progress_safety_hard_weight"], 2.0)
+        self.assertEqual(env_kwargs["progress_safety_hard_distance"], 4.0)
+
+    def test_eval_summary_reports_near_miss_and_clearance_quantiles(self):
+        rows = [
+            {
+                "success": 1, "collision": 0, "out_of_bounds": 0,
+                "timeout": 0, "final_distance_m": 5.0,
+                "mean_depth_error_m": 2.0, "max_depth_error_m": 4.0,
+                "final_depth_error_m": 1.0, "steps": 100,
+                "min_clearance_m": 2.0,
+            },
+            {
+                "success": 1, "collision": 0, "out_of_bounds": 0,
+                "timeout": 0, "final_distance_m": 6.0,
+                "mean_depth_error_m": 3.0, "max_depth_error_m": 5.0,
+                "final_depth_error_m": 2.0, "steps": 110,
+                "min_clearance_m": 12.0,
+            },
+            {
+                "success": 0, "collision": 1, "out_of_bounds": 0,
+                "timeout": 0, "final_distance_m": 40.0,
+                "mean_depth_error_m": 4.0, "max_depth_error_m": 6.0,
+                "final_depth_error_m": 3.0, "steps": 90,
+                "min_clearance_m": -0.5,
+            },
+            {
+                "success": 1, "collision": 0, "out_of_bounds": 0,
+                "timeout": 0, "final_distance_m": 4.0,
+                "mean_depth_error_m": 1.0, "max_depth_error_m": 3.0,
+                "final_depth_error_m": 1.0, "steps": 120,
+                "min_clearance_m": 30.0,
+            },
+        ]
+        summary = _evaluation_summary(rows, 4, (50.0,), 5.0)
+        self.assertAlmostEqual(summary["near_miss_rate"], 0.25)
+        self.assertEqual(summary["near_miss_count"], 1)
+        self.assertAlmostEqual(summary["success_near_miss_rate"], 1.0 / 3.0)
+        self.assertAlmostEqual(summary["mean_min_clearance_m"], 10.875)
+        self.assertAlmostEqual(summary["median_min_clearance_m"], 7.0)
+        self.assertEqual(summary["clearance_safety_distance_m"], 5.0)
+        self.assertEqual(summary["min_clearance_m"], -0.5)
+        self.assertAlmostEqual(
+            summary["collision_min_clearance_m"], -0.5
+        )
 
     def test_eval_callback_rolls_back_regressed_policy_and_lowers_lr(self):
         vec_env = DummyVecEnv([lambda: KinematicUUVEnv(

@@ -43,11 +43,12 @@ class KinematicEnvTests(unittest.TestCase):
         try:
             for seed in range(50):
                 observation, _ = env.reset(seed=seed)
+                low, high = env.goal_distance_range
                 horizontal_distance = float(np.linalg.norm(
                     env.goal[:2] - env.state["position"][:2]
                 ))
-                self.assertGreaterEqual(horizontal_distance, 1200.0)
-                self.assertLessEqual(horizontal_distance, 2200.0)
+                self.assertGreaterEqual(horizontal_distance, low - 1e-6)
+                self.assertLessEqual(horizontal_distance, high + 1e-6)
                 self.assertAlmostEqual(
                     env.depth_reference,
                     float(env.goal[2]),
@@ -134,13 +135,71 @@ class KinematicEnvTests(unittest.TestCase):
         )
         try:
             observation, _ = env.reset(seed=0)
+            # Measure the encoding around the active depth reference; the
+            # sampled initial height need not coincide with goal depth.
+            env.state["position"][2] = env.depth_reference
+            observation = env._observe(clean=True)
             self.assertAlmostEqual(float(observation["motion"][7]), 0.0)
             env.state["position"][2] += 5.0
-            observation = env._observe()
+            observation = env._observe(clean=True)
             self.assertAlmostEqual(float(observation["motion"][7]), 0.5)
             _, _, _, _, info = env.step(np.zeros(3, dtype=np.float32))
             self.assertGreater(info["depth_hold_error_m"], 4.0)
             self.assertGreater(info["depth_hold_penalty"], 0.0)
+        finally:
+            env.close()
+
+    def test_progress_safety_soft_and_hard_zones(self):
+        env = KinematicUUVEnv(
+            max_steps=10,
+            cruise_speed_range=(30.0 * KNOT_MPS, 30.0 * KNOT_MPS),
+            use_dijkstra=False,
+            build_teacher_path=False,
+            terrain_peak_count_range=(0, 0),
+            terrain_base_height_range=(3.0, 3.0),
+            terrain_roughness_scale=0.0,
+            terrain_follow_height=90.0,
+            reward_mode="progress",
+            speed_control_enabled=False,
+            pitch_control_enabled=False,
+            progress_safety_weight=0.35,
+            progress_safety_distance=50.0,
+            progress_safety_hard_weight=1.5,
+            progress_safety_hard_distance=5.0,
+            actuator_noise_std=0.0,
+            current_speed_max=0.0,
+            current_noise_std=0.0,
+            sonar_noise_std=0.0,
+            sonar_dropout=0.0,
+            nav_noise_scale=0.0,
+        )
+        try:
+            env.reset(seed=3)
+            env.terrain.height_grid[...] = 87.0
+            center_z = 87.0 + env.uuv_radius + 1.5
+            env.state["position"] = np.array([0.0, 0.0, center_z])
+            env.state["speed"] = 30.0 * KNOT_MPS
+            env.goal = np.array([30.0, 0.0, center_z])
+            _, reward, terminated, _, info = env.step(
+                np.zeros(3, dtype=np.float32)
+            )
+            self.assertFalse(terminated)
+            clearance = float(info["clearance_m"])
+            self.assertGreater(clearance, 0.0)
+            self.assertLess(clearance, 5.0)
+            expected = 0.35 + 1.5 * (5.0 - clearance) / 5.0
+            self.assertAlmostEqual(
+                info["progress_safety_penalty"], expected, places=6
+            )
+            self.assertAlmostEqual(
+                info["progress_safety_soft_penalty"], 0.35, places=6
+            )
+            self.assertAlmostEqual(
+                info["progress_safety_hard_penalty"],
+                1.5 * (5.0 - clearance) / 5.0,
+                places=6,
+            )
+            self.assertLess(reward, 0.0)
         finally:
             env.close()
 

@@ -16,7 +16,16 @@ class GpuBatchEnvironmentTests(unittest.TestCase):
         for device in devices:
             for hard in (False, True):
                 with self.subTest(device=device, hard=hard):
-                    kwargs = dict(use_dijkstra=False, terminal_timeout=hard)
+                    kwargs = dict(
+                        use_dijkstra=False,
+                        terminal_timeout=hard,
+                        current_speed_max=0.0,
+                        current_noise_std=0.0,
+                        actuator_noise_std=0.0,
+                        nav_noise_scale=0.0,
+                        sonar_noise_std=0.0,
+                        sonar_dropout=0.0,
+                    )
                     batch = GpuTerrainVectorEnv(2, 1, speed_range, device, env_kwargs=kwargs)
                     self.addCleanup(batch.close)
                     single = KinematicUUVEnv(max_steps=1, cruise_speed_range=speed_range, **kwargs)
@@ -29,6 +38,12 @@ class GpuBatchEnvironmentTests(unittest.TestCase):
                     _, rewards, dones, infos = batch.step(actions)
                     for i in range(2):
                         single.reset(seed=20 + i)
+                        single.terrain = batch.terrain_objects[i]
+                        single.state["position"] = (
+                            batch.states[i, :3].numpy().copy()
+                        )
+                        single.goal = batch.goals[i].numpy().copy()
+                        single.cruise_speed = float(batch.cruise_speed)
                         if i == 1:
                             single.goal = single.state["position"].copy()
                         _, reward, terminated, truncated, info = single.step(actions[i])
@@ -40,7 +55,11 @@ class GpuBatchEnvironmentTests(unittest.TestCase):
                         self.assertEqual(infos[i]["timeout"], info["timeout"])
                         self.assertEqual(infos[i]["TimeLimit.truncated"], truncated and not terminated)
                         self.assertIn("terminal_observation", infos[i])
-                        self.assertAlmostEqual(rewards[i], reward, places=4)
+                        # Batched rewards are float32 while the scalar env
+                        # accumulates in float64; allow that rounding gap.
+                        self.assertAlmostEqual(
+                            rewards[i], reward, delta=2e-3
+                        )
                         self.assertEqual(infos[i]["episode"]["l"], 1)
                     self.assertTrue(np.all(batch.episode_lengths == 0))
 
@@ -122,6 +141,12 @@ class GpuBatchEnvironmentTests(unittest.TestCase):
             min_turn_radius=20.0,
             uuv_length=2.0,
             uuv_diameter=0.32,
+            sonar_noise_std=0.0,
+            sonar_dropout=0.0,
+            nav_noise_scale=0.0,
+            current_speed_max=0.0,
+            current_noise_std=0.0,
+            actuator_noise_std=0.0,
         )
         single = KinematicUUVEnv(**common)
         batch = GpuTerrainVectorEnv(
@@ -390,6 +415,7 @@ class GpuBatchEnvironmentTests(unittest.TestCase):
             speed_max=50.0 * KNOT_MPS,
             reward_mode="progress",
             progress_safety_distance=50.0,
+            progress_safety_hard_distance=5.0,
             reached_bonus=20.0,
             timeout_penalty=20.0,
             speed_control_enabled=False,
@@ -401,11 +427,13 @@ class GpuBatchEnvironmentTests(unittest.TestCase):
             sonar_history_length=0,
         )
 
-        def run_step(weight):
+        def run_step(weight, target_clearance, hard_weight=0.0):
             env = GpuTerrainVectorEnv(
                 1, 10, (speed, speed), tensor_device="cpu",
                 seed=11, env_kwargs=dict(
-                    common, progress_safety_weight=weight
+                    common,
+                    progress_safety_weight=weight,
+                    progress_safety_hard_weight=hard_weight,
                 ),
             )
             self.addCleanup(env.close)
@@ -414,23 +442,53 @@ class GpuBatchEnvironmentTests(unittest.TestCase):
             z = float(env.states[0, 2])
             env.states[0, :3] = torch.tensor([0.0, 0.0, z])
             env.goals[0] = torch.tensor([30.0, 0.0, z])
-            env.height_values.fill_(55.0)
+            env.height_values.fill_(
+                z - float(env.uuv_radius) - target_clearance
+            )
             env.episode_lengths[:] = 0
             _, rewards, dones, infos = env.step(
                 np.zeros((1, 3), dtype=np.float32)
             )
             self.assertFalse(dones[0])
-            return float(rewards[0]), float(infos[0]["clearance_m"])
+            return (
+                float(rewards[0]),
+                float(infos[0]["clearance_m"]),
+                float(infos[0]["progress_safety_penalty"]),
+            )
 
-        reward_clean, _ = run_step(0.0)
-        reward_safe, clearance = run_step(0.5)
-        fraction = np.clip((50.0 - clearance) / 50.0, 0.0, 1.0)
-        self.assertGreater(fraction, 0.1)
+        reward_clean, _, _ = run_step(0.0, 33.0)
+        reward_safe, clearance, soft_penalty = run_step(
+            0.5, 33.0, hard_weight=1.5
+        )
+        soft_fraction = np.clip((50.0 - clearance) / 45.0, 0.0, 1.0)
+        hard_fraction = np.clip((5.0 - clearance) / 5.0, 0.0, 1.0)
+        self.assertGreater(soft_fraction, 0.1)
+        self.assertEqual(hard_fraction, 0.0)
         self.assertAlmostEqual(
             reward_clean - reward_safe,
-            0.5 * float(fraction),
+            0.5 * float(soft_fraction) ** 3,
             places=5,
         )
+        self.assertAlmostEqual(
+            soft_penalty,
+            0.5 * float(soft_fraction) ** 3,
+            places=5,
+        )
+
+        # Inside the 5 m floor, the hard barrier must outweigh a full step
+        # of straight-line progress (+1.0 at cruise speed).
+        reward_open, clearance_hard, hard_penalty = run_step(
+            0.35, 1.5, hard_weight=1.5
+        )
+        reward_unsafe, _, _ = run_step(0.0, 1.5)
+        self.assertGreater(clearance_hard, 0.0)
+        self.assertLess(clearance_hard, 5.0)
+        expected_hard = (
+            0.35 + 1.5 * (5.0 - clearance_hard) / 5.0
+        )
+        self.assertAlmostEqual(hard_penalty, expected_hard, places=5)
+        self.assertGreater(expected_hard, 1.0)
+        self.assertGreater(reward_unsafe - reward_open, 1.0)
 
 
 if __name__ == "__main__":

@@ -87,6 +87,8 @@ class KinematicUUVEnv(gym.Env):
         reward_gamma=0.999,
         progress_safety_weight=0.0,
         progress_safety_distance=50.0,
+        progress_safety_hard_weight=0.0,
+        progress_safety_hard_distance=5.0,
         sonar_history_length=0,
         sonar_history_stride=1,
         sonar_pool_size=0,
@@ -239,12 +241,30 @@ class KinematicUUVEnv(gym.Env):
             0.0, float(progress_safety_weight)
         )
         self.progress_safety_distance = float(progress_safety_distance)
+        self.progress_safety_hard_weight = max(
+            0.0, float(progress_safety_hard_weight)
+        )
+        self.progress_safety_hard_distance = float(
+            progress_safety_hard_distance
+        )
         if self.distance_potential_scale <= 0.0:
             raise ValueError("distance_potential_scale must be positive")
         if not 0.0 < self.reward_gamma <= 1.0:
             raise ValueError("reward_gamma must be in (0, 1]")
         if self.progress_safety_distance <= 0.0:
             raise ValueError("progress_safety_distance must be positive")
+        if self.progress_safety_hard_distance <= 0.0:
+            raise ValueError(
+                "progress_safety_hard_distance must be positive"
+            )
+        if (
+            self.progress_safety_distance
+            <= self.progress_safety_hard_distance
+        ):
+            raise ValueError(
+                "progress_safety_distance must exceed "
+                "progress_safety_hard_distance"
+            )
 
         self.sonar_history_length = int(sonar_history_length)
         self.sonar_history_stride = int(sonar_history_stride)
@@ -1231,19 +1251,40 @@ class KinematicUUVEnv(gym.Env):
             0.02,
         )
         if self.reward_mode == "progress":
-            progress_safety = max(
-                0.0,
-                min(
-                    1.0,
-                    (self.progress_safety_distance - clearance)
-                    / self.progress_safety_distance,
-                ),
+            # Two-stage safety shaping on true swept hull clearance:
+            #   * cubic warning from soft_distance down to hard_distance
+            #   * linear barrier inside hard_distance
+            # The cubic term is negligible far away and steep near peaks;
+            # the hard barrier exceeds the maximum +1 progress reward before
+            # the hull enters the 5 m safety floor.
+            soft_distance = self.progress_safety_distance
+            hard_distance = self.progress_safety_hard_distance
+            soft_span = max(soft_distance - hard_distance, 1e-6)
+            soft_fraction = min(
+                1.0,
+                max(0.0, (soft_distance - clearance) / soft_span),
+            )
+            hard_fraction = min(
+                1.0,
+                max(0.0, (hard_distance - clearance) / hard_distance),
+            )
+            progress_safety_soft = (
+                self.progress_safety_weight * soft_fraction ** 3
+            )
+            progress_safety_hard = (
+                self.progress_safety_hard_weight * hard_fraction
+            )
+            progress_safety_penalty = (
+                progress_safety_soft + progress_safety_hard
             )
             reward = (
                 navigation_shaping
-                - self.progress_safety_weight * progress_safety
+                - progress_safety_penalty
             )
         else:
+            progress_safety_soft = 0.0
+            progress_safety_hard = 0.0
+            progress_safety_penalty = 0.0
             reward = (
                 navigation_shaping
                 + yaw_alignment_shaping
@@ -1280,6 +1321,9 @@ class KinematicUUVEnv(gym.Env):
             "depth_reference_m": float(depth_reference),
             "depth_hold_error_m": float(depth_error),
             "depth_hold_penalty": float(depth_hold_penalty),
+            "progress_safety_penalty": float(progress_safety_penalty),
+            "progress_safety_soft_penalty": float(progress_safety_soft),
+            "progress_safety_hard_penalty": float(progress_safety_hard),
             "reward_mode": self.reward_mode,
         }
         terminated = bool(collided or reached or out_of_bounds)

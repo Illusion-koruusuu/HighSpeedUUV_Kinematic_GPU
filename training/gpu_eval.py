@@ -5,7 +5,18 @@ from kinematic_uuv.env import KNOT_MPS
 from kinematic_uuv.gpu_batch_env import GpuTerrainVectorEnv
 
 
-def _evaluation_summary(rows, episodes, speeds_knots):
+def _evaluation_summary(rows, episodes, speeds_knots,
+                        near_miss_threshold=5.0):
+    min_clearances = np.asarray([
+        row["min_clearance_m"] for row in rows
+    ], dtype=np.float64)
+    success_mask = np.asarray([bool(row["success"]) for row in rows])
+    collision_mask = np.asarray([bool(row["collision"]) for row in rows])
+    threshold = float(near_miss_threshold)
+    near_miss_mask = (
+        (min_clearances > 0.0) & (min_clearances <= threshold)
+    )
+    success_min = min_clearances[success_mask]
     return {
         "episodes_per_speed": episodes,
         "speeds_knots": list(speeds_knots),
@@ -26,6 +37,27 @@ def _evaluation_summary(rows, episodes, speeds_knots):
         "min_clearance_m": float(np.min([
             row["min_clearance_m"] for row in rows
         ])),
+        "clearance_safety_distance_m": threshold,
+        "mean_min_clearance_m": float(np.mean(min_clearances)),
+        "median_min_clearance_m": float(np.median(min_clearances)),
+        "min_clearance_p25_m": float(np.quantile(min_clearances, 0.25)),
+        "near_miss_rate": float(np.mean(near_miss_mask)),
+        "near_miss_count": int(np.sum(near_miss_mask)),
+        "success_near_miss_rate": (
+            float(np.mean(success_min <= threshold))
+            if success_min.size else None
+        ),
+        "success_mean_min_clearance_m": (
+            float(np.mean(success_min)) if success_min.size else None
+        ),
+        "success_min_clearance_p25_m": (
+            float(np.quantile(success_min, 0.25))
+            if success_min.size else None
+        ),
+        "collision_min_clearance_m": (
+            float(np.min(min_clearances[collision_mask]))
+            if np.any(collision_mask) else None
+        ),
         "mean_steps": float(np.mean([row["steps"] for row in rows])),
         "rows": rows,
     }
@@ -157,5 +189,12 @@ def _evaluate_gpu(model, episodes, seed, speeds_knots, episode_steps,
                 env.close()
     finally:
         model.policy.set_training_mode(True)
-    return _evaluation_summary(rows, episodes, speeds_knots)
+    return _evaluation_summary(
+        rows,
+        episodes,
+        speeds_knots,
+        near_miss_threshold=float(
+            env_kwargs.get("progress_safety_hard_distance", 5.0)
+        ),
+    )
 
