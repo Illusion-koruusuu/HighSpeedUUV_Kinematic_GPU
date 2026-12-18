@@ -26,16 +26,23 @@ def main():
         sensor_backend="cpu",
         sensor_device="cpu",
     )
-    model = ApfModel()
+    model = ApfModel(
+        range_min=1.0,
+        range_max=float(env_kwargs.get("sonar_range_max", 300.0)),
+    )
     rows = []
     for seed in range(SEED, SEED + EPISODES):
         env = KinematicUUVEnv(**env_kwargs)
         env.cruise_speed_override = SPEED_KNOTS * KNOT_MPS
         try:
             observation, _ = env.reset(seed=seed)
+            depth_errors = []
             while True:
                 action, _ = model.predict(observation, deterministic=True)
                 observation, _, terminated, truncated, info = env.step(action)
+                depth_errors.append(float(
+                    info.get("depth_hold_error_m", 0.0)
+                ))
                 if terminated or truncated:
                     break
             success = bool(info["reached"])
@@ -49,7 +56,7 @@ def main():
                 "out_of_bounds": int(out_of_bounds),
                 "timeout": int(timeout),
                 "final_distance_m": float(info.get("distance_to_goal", 0.0)),
-                "mean_depth_error_m": float(info.get("mean_depth_error_m", 0.0)),
+                "mean_depth_error_m": float(np.mean(depth_errors)),
             })
         finally:
             env.close()
